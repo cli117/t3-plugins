@@ -54,16 +54,16 @@ const STYLES = `
 }
 .dock-handle {
   width: 10px;
-  height: 18px;
+  height: 22px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: grab;
   color: var(--muted);
   opacity: 0.65;
-  font-size: 10px;
 }
 .dock-handle:active { cursor: grabbing; }
+.dock svg { display: block; }
 .dock-slots { display: inline-flex; align-items: center; gap: 2px; }
 .pill-btn {
   appearance: none;
@@ -72,12 +72,12 @@ const STYLES = `
   color: var(--text);
   font: inherit;
   font-size: 11.5px;
+  line-height: 1;
   height: 22px;
-  padding: 0 7px;
+  padding: 0 6px;
   border-radius: 999px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   cursor: pointer;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -89,14 +89,18 @@ const STYLES = `
 .pill-btn.update-pill:hover:not(:disabled) { filter: brightness(1.06); }
 .pill-btn.icon-only { padding: 0; width: 22px; justify-content: center; color: var(--muted); }
 .pill-btn.icon-only:hover { color: var(--text); }
-.pill-slot { display: inline-grid; align-items: center; justify-items: end; }
+.pill-slot { display: inline-grid; align-items: center; justify-items: center; }
 .pill-slot > * { grid-area: 1 / 1; }
 .pill-sizer { visibility: hidden; pointer-events: none; user-select: none; }
-.pill-center { justify-self: center; }
-.pill-group { display: inline-flex; align-items: center; gap: 4px; }
+.pill-pair { display: inline-flex; align-items: center; gap: 3px; }
+.pill-pair.wide { gap: 5px; }
+.pill-label { font-size: 11px; color: var(--muted); }
+.pill-group { display: inline-flex; align-items: center; }
 .pill-group[hidden] { display: none; }
-.pill-sep { color: var(--muted); }
-.pill-cache-icon { display: inline-flex; align-items: center; flex: none; opacity: 0.8; }
+.pill-sep { width: 1px; height: 10px; background: var(--border); flex: none; margin: 0 6px; }
+.pill-cache-icon { display: inline-flex; align-items: center; flex: none; color: var(--muted); transform: translateY(-0.5px); }
+.pill-group.tone-warn .pill-cache-icon,
+.pill-group.tone-danger .pill-cache-icon { color: inherit; }
 .tone-warn { color: var(--warn); }
 .tone-danger { color: var(--danger); }
 .dot {
@@ -484,8 +488,9 @@ export function createUiHost({ config, store, plugins }) {
 
   const dock = document.createElement('div');
   dock.className = 'dock';
+  const handleIcon = `<svg width="6" height="12" viewBox="0 0 6 12" fill="currentColor" aria-hidden="true"><circle cx="3" cy="2.5" r="1"/><circle cx="3" cy="6" r="1"/><circle cx="3" cy="9.5" r="1"/></svg>`;
   const settingsIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>`;
-  dock.innerHTML = `<span class="dock-handle" title="拖动位置">⋮</span><div class="dock-slots"></div><button class="pill-btn update-pill" data-role="update" hidden>↑ 更新</button><button class="pill-btn icon-only" data-role="settings" title="T3 插件集设置 (Alt+Shift+P)" aria-label="插件设置">${settingsIcon}</button>`;
+  dock.innerHTML = `<span class="dock-handle" title="拖动位置">${handleIcon}</span><div class="dock-slots"></div><button class="pill-btn update-pill" data-role="update" hidden>↑ 更新</button><button class="pill-btn icon-only" data-role="settings" title="T3 插件集设置 (Alt+Shift+P)" aria-label="插件设置">${settingsIcon}</button>`;
   shadow.appendChild(dock);
 
   const slotsEl = dock.querySelector('.dock-slots');

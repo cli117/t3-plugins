@@ -21,7 +21,7 @@ function fmtPct(v, digits = 0) {
 }
 
 const CACHE_ICON_SVG =
-  '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="8" cy="3.75" rx="5.25" ry="2.1"/><path d="M2.75 3.75v4.1c0 1.16 2.35 2.1 5.25 2.1s5.25-.94 5.25-2.1v-4.1"/><path d="M2.75 7.85v4.1c0 1.16 2.35 2.1 5.25 2.1s5.25-.94 5.25-2.1v-4.1"/></svg>';
+  '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>';
 
 const CACHE_LEVEL_META = {
   high: { label: '高命中', badge: 'ok' },
@@ -133,53 +133,69 @@ export const tpsMeterPlugin = {
       }
     }
 
-    function makeSlot(sizerText, initialText) {
-      const wrap = document.createElement('span');
-      wrap.className = 'pill-slot';
-      const sizer = document.createElement('span');
-      sizer.className = 'pill-sizer';
-      sizer.setAttribute('aria-hidden', 'true');
-      sizer.textContent = sizerText;
-      const val = document.createElement('span');
-      val.textContent = initialText;
-      wrap.append(sizer, val);
-      return { wrap, val };
+    function makePair(children, wide = false) {
+      const el = document.createElement('span');
+      el.className = wide ? 'pill-pair wide' : 'pill-pair';
+      el.append(...children);
+      return el;
     }
 
-    function makeGroup(...children) {
+    function makeSlot(sizerText, initialText, makePrefix = null, wide = false) {
+      const wrap = document.createElement('span');
+      wrap.className = 'pill-slot';
+      const sizerVal = document.createElement('span');
+      sizerVal.textContent = sizerText;
+      const sizer = makePair(makePrefix ? [makePrefix(), sizerVal] : [sizerVal], wide);
+      sizer.classList.add('pill-sizer');
+      sizer.setAttribute('aria-hidden', 'true');
+      const val = document.createElement('span');
+      val.textContent = initialText;
+      const prefix = makePrefix ? makePrefix() : null;
+      wrap.append(sizer, makePair(prefix ? [prefix, val] : [val], wide));
+      return { wrap, val, prefix };
+    }
+
+    function makeGroup(child) {
       const group = document.createElement('span');
       group.className = 'pill-group';
       const sep = document.createElement('span');
       sep.className = 'pill-sep';
-      sep.textContent = '·';
-      group.append(sep, ...children);
+      sep.setAttribute('aria-hidden', 'true');
+      group.append(sep, child);
       return group;
     }
 
-    function setSlot(el, text, center = false) {
-      el.textContent = text;
-      el.classList.toggle('pill-center', center);
-    }
+    const makeDot = () => {
+      const d = document.createElement('span');
+      d.className = 'dot';
+      return d;
+    };
+    const makeTtftLabel = () => {
+      const s = document.createElement('span');
+      s.className = 'pill-label';
+      s.textContent = 'TTFT';
+      return s;
+    };
+    const makeCacheIcon = () => {
+      const s = document.createElement('span');
+      s.className = 'pill-cache-icon';
+      s.innerHTML = CACHE_ICON_SVG;
+      return s;
+    };
 
     const btn = document.createElement('button');
     btn.className = 'pill-btn';
     btn.title = '点击查看当前会话 TPS 详情';
-    const dot = document.createElement('span');
-    dot.className = 'dot';
-    const mainSlot = makeSlot('~999 tok/s', '-- tok/s');
-    const ttftPrefix = document.createElement('span');
-    ttftPrefix.textContent = 'TTFT';
-    const ttftSlot = makeSlot('99.9s', '--');
-    const ttftGroup = makeGroup(ttftPrefix, ttftSlot.wrap);
-    const cacheIcon = document.createElement('span');
-    cacheIcon.className = 'pill-cache-icon';
-    cacheIcon.innerHTML = CACHE_ICON_SVG;
-    const cacheSlot = makeSlot('100%', '--%');
-    const cacheGroup = makeGroup(cacheIcon, cacheSlot.wrap);
+    const mainSlot = makeSlot('~999 tok/s', '-- tok/s', makeDot, true);
+    const dot = mainSlot.prefix;
+    const ttftSlot = makeSlot('99.9s', '--', makeTtftLabel);
+    const ttftGroup = makeGroup(ttftSlot.wrap);
+    const cacheSlot = makeSlot('100%', '--%', makeCacheIcon);
+    const cacheGroup = makeGroup(cacheSlot.wrap);
     cacheGroup.title = '缓存命中率（优先显示最新一步，点击查看会话平均）';
     const ctxSlot = makeSlot('100%', '--%');
     const ctxGroup = makeGroup(ctxSlot.wrap);
-    btn.append(dot, mainSlot.wrap, ttftGroup, cacheGroup, ctxGroup);
+    btn.append(mainSlot.wrap, ttftGroup, cacheGroup, ctxGroup);
 
     function currentThreadId() {
       const route = store.getRoute();
@@ -350,7 +366,7 @@ export const tpsMeterPlugin = {
       if (settings.showTtft) {
         const hasTtft = ttftSec !== null;
         ttftGroup.classList.toggle('muted', !hasTtft);
-        setSlot(ttftSlot.val, hasTtft ? fmtSec(ttftSec) : '--', !hasTtft);
+        ttftSlot.val.textContent = hasTtft ? fmtSec(ttftSec) : '--';
       }
       cacheGroup.hidden = !settings.showCache;
       if (settings.showCache) {
@@ -358,13 +374,13 @@ export const tpsMeterPlugin = {
         cacheGroup.classList.toggle('muted', !hasCache);
         cacheGroup.classList.toggle('tone-warn', latestCache?.level === 'warn');
         cacheGroup.classList.toggle('tone-danger', latestCache?.level === 'low');
-        setSlot(cacheSlot.val, hasCache ? fmtPct(latestCache.rate) : '--%', !hasCache);
+        cacheSlot.val.textContent = hasCache ? fmtPct(latestCache.rate) : '--%';
       }
       ctxGroup.hidden = !settings.showContext;
       if (settings.showContext) {
         const hasCtx = contextPct !== null;
         ctxGroup.classList.toggle('muted', !hasCtx);
-        setSlot(ctxSlot.val, hasCtx ? `${contextPct.toFixed(0)}%` : '--%', !hasCtx);
+        ctxSlot.val.textContent = hasCtx ? `${contextPct.toFixed(0)}%` : '--%';
       }
     }
 
@@ -373,7 +389,7 @@ export const tpsMeterPlugin = {
       const threadId = currentThreadId();
       if (!threadId) {
         dot.className = 'dot';
-        setSlot(mainSlot.val, '-- tok/s');
+        mainSlot.val.textContent = '-- tok/s';
         setSecondary(null, null, null);
         stopTick();
         if (ui.isPopoverOpen('tps-meter')) ui.updatePopover('tps-meter', renderPopover);
@@ -385,27 +401,24 @@ export const tpsMeterPlugin = {
       });
       if (!current) {
         dot.className = 'dot';
-        setSlot(mainSlot.val, '-- tok/s');
+        mainSlot.val.textContent = '-- tok/s';
         setSecondary(null, null, null);
         stopTick();
       } else {
         dot.className = `dot ${current.phase === 'done' ? '' : current.phase}`;
         if (current.tps !== null) {
-          setSlot(mainSlot.val, fmtTps(current.tps, current.estimated, 0));
+          mainSlot.val.textContent = fmtTps(current.tps, current.estimated, 0);
         } else if (current.phase !== 'done') {
-          setSlot(
-            mainSlot.val,
+          mainSlot.val.textContent =
             current.phase === 'tool'
               ? '工具中'
               : current.hasFirstOutput
                 ? '思考中'
-                : '等待中',
-            true,
-          );
+                : '等待中';
         } else if (display?.tps != null) {
-          setSlot(mainSlot.val, fmtTps(display.tps, display.estimated, 0));
+          mainSlot.val.textContent = fmtTps(display.tps, display.estimated, 0);
         } else {
-          setSlot(mainSlot.val, '-- tok/s');
+          mainSlot.val.textContent = '-- tok/s';
         }
         setSecondary(current.ttftSec, current.latestCache, current.contextPct);
         if (current.phase === 'streaming' || current.phase === 'waiting' || current.phase === 'tool') {
