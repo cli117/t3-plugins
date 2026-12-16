@@ -1249,7 +1249,18 @@ export function createUiHost({ config, store, plugins }) {
             row.className = 'field';
             const label = document.createElement('label');
             label.textContent = field.label;
-            row.appendChild(label);
+            if (field.hint) {
+              const labelBox = document.createElement('div');
+              labelBox.style.flex = '1';
+              labelBox.style.minWidth = '0';
+              const hint = document.createElement('div');
+              hint.className = 'field-hint';
+              hint.textContent = field.hint;
+              labelBox.append(label, hint);
+              row.appendChild(labelBox);
+            } else {
+              row.appendChild(label);
+            }
 
             if (field.type === 'boolean') {
               row.appendChild(

@@ -19,7 +19,8 @@ export const settledCleanerPlugin = {
   settingsSchema: [
     {
       key: 'maxAgeDays',
-      label: '超期天数阈值（0 为关闭）',
+      label: '超过多少天算过期',
+      hint: '填 0 表示关闭',
       type: 'number',
       default: 7,
       min: 0,
@@ -34,7 +35,8 @@ export const settledCleanerPlugin = {
     },
     {
       key: 'maxItems',
-      label: '极短会话最大条目数（0 为关闭）',
+      label: '极短会话最多几条记录',
+      hint: '填 0 表示关闭',
       type: 'number',
       default: 4,
       min: 0,

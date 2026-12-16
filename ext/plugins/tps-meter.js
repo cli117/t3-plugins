@@ -23,38 +23,31 @@ export const tpsMeterPlugin = {
   settingsSchema: [
     {
       key: 'mode',
-      label: 'TPS 计算口径',
+      label: '速度统计方式',
+      hint: '均自动排除工具执行时间',
       type: 'select',
       default: 'streaming',
       options: [
-        { value: 'streaming', label: '仅活跃流式（不含首字与工具耗时）' },
-        { value: 'overall', label: '含首字耗时（不含工具耗时）' },
+        { value: 'streaming', label: '纯生成速度（不含首字等待）' },
+        { value: 'overall', label: '综合速度（含首字等待）' },
       ],
     },
     {
       key: 'showTtft',
-      label: '胶囊内显示首字耗时 (TTFT)',
+      label: '浮条显示首字耗时 (TTFT)',
       type: 'boolean',
       default: true,
     },
     {
       key: 'showContext',
-      label: '胶囊内显示上下文占比',
+      label: '浮条显示上下文占比',
       type: 'boolean',
       default: false,
     },
     {
-      key: 'burstGapMs',
-      label: '流式停顿分段阈值 (ms)',
-      type: 'number',
-      default: 2500,
-      min: 500,
-      max: 15000,
-      step: 500,
-    },
-    {
       key: 'useLocalHelper',
-      label: '本机 Antigravity 子步思考统计（未安装自动回退）',
+      label: '显示本机 Antigravity 思考期速度',
+      hint: '按每次思考与工具调用实时刷新；未安装或查看远程会话时自动回退',
       type: 'boolean',
       default: true,
     },
@@ -62,7 +55,7 @@ export const tpsMeterPlugin = {
 
   mount({ store, ui, getSettings }) {
     let settings = getSettings();
-    let tracker = createTpsTracker({ burstGapMs: settings.burstGapMs });
+    let tracker = createTpsTracker();
     let tickTimer = null;
     let helperInflight = false;
     let helperDisabledUntil = 0;
@@ -365,9 +358,7 @@ export const tpsMeterPlugin = {
 
     return {
       onSettingsChange(next) {
-        const gapChanged = next.burstGapMs !== settings.burstGapMs;
         settings = next;
-        if (gapChanged) tracker = createTpsTracker({ burstGapMs: settings.burstGapMs });
         if (settings.useLocalHelper) {
           helperDisabledUntil = 0;
           void maybePollHelper({ force: true });

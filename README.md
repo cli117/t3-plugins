@@ -12,8 +12,8 @@
    - 通过 T3 统一的 WebSocket 事件计算输出速度，同时支持 **Antigravity、Codex** 等所有接入 T3 的模型（包括直连远程环境）。
    - 未进入连续吐字前明确展示当前阶段（`等待中` / `思考中` / `工具中` + `TTFT`），不再混淆暂显上一轮速度；流式吐字中估算 `~tok/s`，回合结束按精确 `outputTokens` 自动校准。
    - **可选本机 Antigravity 子步思考统计**（`helper.mjs`，默认随 `--install` 安装）：只读解析本机 `antigravity-acp/conversations/<id>.db` 的 `gen_metadata` 数值字段（`output/thinking/response` Token、`timeToFirstToken`、`streamingDuration`），在思考与调工具阶段按每个子调用实时刷新 TPS；未安装或查看远程环境时自动静默回退到纯前端模式。
-   - 点击胶囊查看流式速度、含首字速度、最近一步速度（原生子步模式下）、TTFT、流式/工具耗时、输出/思考/输入/缓存 Token、缓存命中率、上下文占比及最近 10 次回合。
-   - 支持配置计算口径（仅活跃流式 / 含首字）、胶囊展示项、流式停顿分段阈值与本机子步统计开关。
+   - 点击浮条查看流式速度、含首字速度、最近一步速度（原生子步模式下）、TTFT、流式/工具耗时、输出/思考/输入/缓存 Token、缓存命中率、上下文占比及最近 10 次回合。
+   - 支持配置速度统计方式（纯生成速度 / 综合速度）、浮条展示项与本机 Antigravity 思考期速度开关。
 2. **Settled 批量归档（`settled-cleaner`，默认关闭）**
    - 入口位于设置弹窗的「Settled 批量归档」卡片内（不占用悬浮条空间）。
    - 按「超期天数」「标题关键词」「极短条目数」筛选 Settled 会话，支持点击「加载更早」分页拉取历史 Settled；连接多个环境时自动显示所属环境标签并提供按环境筛选。
@@ -74,7 +74,7 @@ t3-plugins/
 │   │   └── loader.js          # 插件注册与生命周期管理
 │   └── plugins/
 │       ├── tps-core.js        # TPS 计时与 Token 估算/校准逻辑
-│       ├── tps-meter.js       # 实时 TPS 胶囊与详情弹窗
+│       ├── tps-meter.js       # 实时 TPS 浮条与详情弹窗
 │       ├── settled-core.js    # Settled 筛选与保护规则
 │       └── settled-cleaner.js # Settled 批量归档面板
 └── test/
