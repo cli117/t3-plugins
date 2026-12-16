@@ -5,6 +5,7 @@
   if (typeof NativeWebSocket !== 'function') return;
 
   const decoder = new TextDecoder();
+  const FRAME_PART_PREFIX = '\u001e';
   const sockets = new Map();
   const listeners = new Set();
   const preBuffer = [];
@@ -82,11 +83,17 @@
       else super(url);
 
       const socketId = nextSocketId++;
+      let hasFrameParts = false;
+      try {
+        hasFrameParts = new URL(String(url), globalThis.location?.href).searchParams.get('frameParts') === '1';
+      } catch {}
       const rec = {
         id: socketId,
         ws: this,
         url: String(url),
         isRpc: false,
+        hasFrameParts,
+        framePartBuf: '',
         idIsString: false,
         headersIsArray: false,
         pending: new Map(),
@@ -104,6 +111,7 @@
           entry.reject(new Error('WebSocket closed'));
         }
         rec.pending.clear();
+        rec.framePartBuf = '';
         sockets.delete(socketId);
         emit({ kind: 'close', socketId, at: Date.now() });
       });
@@ -133,15 +141,46 @@
       const cached = rec.eventState.get(ev);
       if (cached !== undefined) return cached;
 
-      if (!rec.isRpc) {
+      if (!rec.isRpc && !rec.hasFrameParts) {
         rec.eventState.set(ev, ev);
         return ev;
       }
 
-      const parsed = tryParseRpcFrames(ev.data);
+      let rawData = ev.data;
+      let wasAssembled = false;
+      if (rec.hasFrameParts && typeof rawData === 'string') {
+        if (rawData.startsWith(FRAME_PART_PREFIX)) {
+          rec.framePartBuf += rawData.slice(1);
+          rec.eventState.set(ev, null);
+          return null;
+        }
+        if (rec.framePartBuf.length > 0) {
+          rawData = rec.framePartBuf + rawData;
+          rec.framePartBuf = '';
+          wasAssembled = true;
+        }
+      }
+
+      const wrapAssembled = () =>
+        wasAssembled
+          ? new MessageEvent('message', {
+              data: rawData,
+              origin: ev.origin,
+              lastEventId: ev.lastEventId,
+            })
+          : ev;
+
+      if (!rec.isRpc) {
+        const out = wrapAssembled();
+        rec.eventState.set(ev, out);
+        return out;
+      }
+
+      const parsed = tryParseRpcFrames(rawData);
       if (!parsed) {
-        rec.eventState.set(ev, ev);
-        return ev;
+        const out = wrapAssembled();
+        rec.eventState.set(ev, out);
+        return out;
       }
 
       const at = Date.now();
@@ -156,16 +195,43 @@
         const owned = reqKey !== null ? rec.pending.get(reqKey) : undefined;
         if (owned) {
           swallowed = true;
+          if (owned.interrupted) {
+            if (msg._tag === 'Exit') {
+              clearTimeout(owned.timer);
+              rec.pending.delete(reqKey);
+            }
+            continue;
+          }
           if (msg._tag === 'Chunk' && Array.isArray(msg.values)) {
+            if (owned.match) {
+              const hit = msg.values.find(owned.match);
+              if (hit !== undefined) {
+                owned.interrupted = true;
+                clearTimeout(owned.timer);
+                owned.timer = setTimeout(() => rec.pending.delete(reqKey), 5000);
+                try {
+                  NativeWebSocket.prototype.send.call(
+                    rec.ws,
+                    JSON.stringify({ _tag: 'Interrupt', requestId: msg.requestId }),
+                  );
+                } catch {}
+                owned.resolve(hit);
+                continue;
+              }
+            }
             owned.chunks.push(...msg.values);
-            // Effect RPC streams require Ack if more chunks may follow.
             try {
-              super.send(JSON.stringify({ _tag: 'Ack', requestId: msg.requestId }));
+              NativeWebSocket.prototype.send.call(
+                rec.ws,
+                JSON.stringify({ _tag: 'Ack', requestId: msg.requestId }),
+              );
             } catch {}
           } else if (msg._tag === 'Exit') {
             clearTimeout(owned.timer);
             rec.pending.delete(reqKey);
-            if (msg.exit && msg.exit._tag === 'Success') {
+            if (owned.match) {
+              owned.reject(new Error('Stream ended before matching chunk'));
+            } else if (msg.exit && msg.exit._tag === 'Success') {
               owned.resolve(owned.chunks.length > 0 ? { value: msg.exit.value, chunks: owned.chunks } : msg.exit.value);
             } else {
               owned.reject(new Error(extractRpcError(msg.exit?.cause)));
@@ -189,6 +255,8 @@
             lastEventId: ev.lastEventId,
           });
         }
+      } else if (wasAssembled) {
+        result = wrapAssembled();
       }
       rec.eventState.set(ev, result);
       return result;
@@ -276,6 +344,46 @@
         }
       }
       return out;
+    },
+    rpcFirstChunk(socketId, tag, payload, match, { timeoutMs = 15000 } = {}) {
+      const rec = sockets.get(socketId);
+      if (!rec || rec.ws.readyState !== NativeWebSocket.OPEN) {
+        return Promise.reject(new Error(`RPC socket ${socketId} is not open`));
+      }
+      const rawId = nextRpcId++;
+      const id = rec.idIsString ? String(rawId) : rawId;
+      const reqKey = String(rawId);
+      const frame = {
+        _tag: 'Request',
+        id,
+        tag,
+        payload,
+        headers: rec.headersIsArray ? [] : {},
+      };
+      return new Promise((resolve, reject) => {
+        const entry = {
+          chunks: [],
+          match,
+          interrupted: false,
+          resolve,
+          reject,
+          timer: setTimeout(() => {
+            rec.pending.delete(reqKey);
+            try {
+              NativeWebSocket.prototype.send.call(rec.ws, JSON.stringify({ _tag: 'Interrupt', requestId: id }));
+            } catch {}
+            reject(new Error(`RPC timeout (${tag})`));
+          }, timeoutMs),
+        };
+        rec.pending.set(reqKey, entry);
+        try {
+          NativeWebSocket.prototype.send.call(rec.ws, JSON.stringify(frame));
+        } catch (err) {
+          clearTimeout(entry.timer);
+          rec.pending.delete(reqKey);
+          reject(err);
+        }
+      });
     },
     rpcCall(socketId, tag, payload, { timeoutMs = 15000 } = {}) {
       const rec = sockets.get(socketId);

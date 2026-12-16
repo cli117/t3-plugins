@@ -227,8 +227,8 @@ export const tpsMeterPlugin = {
     });
 
     const unsubs = [
-      store.on('thread:snapshot', ({ threadId, projection, at }) => {
-        tracker.onSnapshot(threadId, projection, at);
+      store.on('thread:snapshot', ({ threadId, projection, hasMoreHistory, at }) => {
+        tracker.onSnapshot(threadId, projection, at, { hasMoreHistory });
         if (threadId === currentThreadId()) render();
       }),
       store.on('thread:delta', ({ threadId, delta, at }) => {
@@ -248,7 +248,7 @@ export const tpsMeterPlugin = {
     const initialThreadId = currentThreadId();
     if (initialThreadId) {
       const snap = store.getThreadSnapshot(initialThreadId);
-      if (snap) tracker.onSnapshot(initialThreadId, snap.projection, snap.at);
+      if (snap) tracker.onSnapshot(initialThreadId, snap.projection, snap.at, { hasMoreHistory: snap.hasMoreHistory });
     }
 
     ui.setDockSlot('tps-meter', btn);

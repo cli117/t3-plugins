@@ -38,6 +38,11 @@ export function createStore(wsHook) {
   const threadsByKey = new Map(); // `${socketId}:${threadId}` -> threadRecord
   const olderSettledBySocket = new Map(); // socketId -> { count, loadedAll }
   const lastSnapshotByThread = new Map(); // threadId -> { projection, at }
+  const hydratedShellSockets = new Set();
+  const shellHydrateState = new Map(); // socketId -> { inflight, attempts, nextRetryAt }
+  const hydratedThreads = new Set(); // `${socketId}:${threadId}`
+  const threadHydrateState = new Map(); // `${socketId}:${threadId}` -> { inflight, attempts, nextRetryAt }
+  const MAX_HYDRATE_ATTEMPTS = 2;
   let started = false;
   let route = parseRoute(getRoutePath());
 
@@ -82,10 +87,12 @@ export function createStore(wsHook) {
     threadsByKey.set(key, { ...raw, __socketId: socketId, __key: key });
   }
 
-  function handleShellValue(socketId, value) {
+  function handleShellValue(socketId, value, req) {
     const env = decodeShellEnvelope(value);
     if (!env || typeof env !== 'object') return;
     if (env.kind === 'snapshot' && env.snapshot) {
+      if (req) req.sawSnapshot = true;
+      hydratedShellSockets.add(socketId);
       const snap = env.snapshot;
       for (const k of [...projectsByKey.keys()]) {
         if (k.startsWith(`${socketId}:`)) projectsByKey.delete(k);
@@ -135,6 +142,8 @@ export function createStore(wsHook) {
     } else if (env.kind === 'thread.removed' && env.threadId) {
       threadsByKey.delete(`${socketId}:${env.threadId}`);
       emit('shell:change', { socketId });
+    } else if (env.kind === 'synchronized' && req && !req.sawSnapshot && !hydratedShellSockets.has(socketId)) {
+      void hydrateShell(socketId);
     }
   }
 
@@ -146,19 +155,103 @@ export function createStore(wsHook) {
     return decoded.threads.length;
   }
 
-  function handleThreadValue(socketId, threadId, value, at) {
+  function hydrateShell(socketId, { force = false } = {}) {
+    if (!wsHook || hydratedShellSockets.has(socketId)) return Promise.resolve();
+    const state = shellHydrateState.get(socketId) || { inflight: null, attempts: 0, nextRetryAt: 0 };
+    if (state.inflight) return state.inflight;
+    if (!force && (state.attempts >= MAX_HYDRATE_ATTEMPTS || Date.now() < state.nextRetryAt)) {
+      return Promise.resolve();
+    }
+    shellHydrateState.set(socketId, state);
+    state.inflight = wsHook
+      .rpcFirstChunk(
+        socketId,
+        'orchestration.subscribeShell',
+        { omitIdleSubagents: true, compactShell: true, compactIds: true },
+        (v) => v && typeof v === 'object' && v.kind === 'snapshot',
+      )
+      .then((snapEnv) => {
+        shellHydrateState.delete(socketId);
+        handleShellValue(socketId, snapEnv);
+      })
+      .catch((err) => {
+        state.attempts += 1;
+        state.nextRetryAt = Date.now() + 30000 * state.attempts;
+        console.warn('[t3-plugins] hydrateShell failed:', err?.message || err);
+      })
+      .finally(() => {
+        state.inflight = null;
+      });
+    return state.inflight;
+  }
+
+  function hydrateThread(socketId, threadId) {
+    if (!wsHook || !threadId) return;
+    const key = `${socketId}:${threadId}`;
+    if (hydratedThreads.has(key)) return;
+    const state = threadHydrateState.get(key) || { inflight: false, attempts: 0, nextRetryAt: 0 };
+    if (state.inflight || state.attempts >= MAX_HYDRATE_ATTEMPTS || Date.now() < state.nextRetryAt) return;
+    state.inflight = true;
+    threadHydrateState.set(key, state);
+    wsHook
+      .rpcFirstChunk(
+        socketId,
+        'orchestration.subscribeThread',
+        {
+          threadId,
+          acceptBoundedSnapshot: true,
+          acceptCompactIds: true,
+          acceptCompactItemBodies: true,
+          acceptPrunedOffWindowMessages: true,
+        },
+        (v) => v && typeof v === 'object' && v.kind === 'snapshot',
+      )
+      .then((snapEnv) => {
+        threadHydrateState.delete(key);
+        handleThreadValue(socketId, threadId, snapEnv, Date.now());
+      })
+      .catch((err) => {
+        state.attempts += 1;
+        state.nextRetryAt = Date.now() + 30000 * state.attempts;
+        console.warn('[t3-plugins] hydrateThread failed:', err?.message || err);
+      })
+      .finally(() => {
+        state.inflight = false;
+      });
+  }
+
+  function handleThreadValue(socketId, threadId, value, at, req) {
     const env = decodeThreadEnvelope(value);
     if (!env || typeof env !== 'object') return;
     if (env.kind === 'snapshot' && env.projection) {
+      if (req) req.sawSnapshot = true;
+      hydratedThreads.add(`${socketId}:${threadId}`);
+      const hasMoreHistory = env.hasMoreHistory === true || Boolean(req?.deferredWork);
       lastSnapshotByThread.delete(threadId);
-      lastSnapshotByThread.set(threadId, { projection: env.projection, at });
+      lastSnapshotByThread.set(threadId, { projection: env.projection, at, hasMoreHistory });
       if (lastSnapshotByThread.size > 20) {
         lastSnapshotByThread.delete(lastSnapshotByThread.keys().next().value);
       }
-      emit('thread:snapshot', { socketId, threadId, projection: env.projection, at });
+      emit('thread:snapshot', {
+        socketId,
+        threadId,
+        projection: env.projection,
+        hasMoreHistory,
+        at,
+      });
+    } else if (env.kind === 'synchronized') {
+      if (req && !req.sawSnapshot && !hydratedThreads.has(`${socketId}:${threadId}`)) {
+        hydrateThread(socketId, threadId);
+      }
     } else if (env.kind === 'event' && env.event) {
+      if (req && req.resumed && !req.sawSnapshot && !hydratedThreads.has(`${socketId}:${threadId}`)) {
+        hydrateThread(socketId, threadId);
+      }
       emit('thread:event', { socketId, threadId, event: env.event, at });
     } else if (env.kind === 'text-delta') {
+      if (req && req.resumed && !req.sawSnapshot && !hydratedThreads.has(`${socketId}:${threadId}`)) {
+        hydrateThread(socketId, threadId);
+      }
       emit('thread:delta', { socketId, threadId, delta: env, at });
     }
   }
@@ -168,6 +261,14 @@ export function createStore(wsHook) {
       requestsBySocket.delete(item.socketId);
       envBySocket.delete(item.socketId);
       olderSettledBySocket.delete(item.socketId);
+      hydratedShellSockets.delete(item.socketId);
+      shellHydrateState.delete(item.socketId);
+      for (const k of [...hydratedThreads]) {
+        if (k.startsWith(`${item.socketId}:`)) hydratedThreads.delete(k);
+      }
+      for (const k of [...threadHydrateState.keys()]) {
+        if (k.startsWith(`${item.socketId}:`)) threadHydrateState.delete(k);
+      }
       for (const k of [...projectsByKey.keys()]) {
         if (k.startsWith(`${item.socketId}:`)) projectsByKey.delete(k);
       }
@@ -186,16 +287,35 @@ export function createStore(wsHook) {
         const key = String(msg.id);
         const reqMap = getReqMap(socketId);
         if (msg.tag === 'orchestration.subscribeShell') {
-          reqMap.set(key, { kind: 'shell' });
+          reqMap.set(key, { kind: 'shell', sawSnapshot: false });
         } else if (msg.tag === 'orchestration.subscribeThread' && msg.payload?.threadId) {
-          reqMap.set(key, { kind: 'thread', threadId: msg.payload.threadId });
+          const threadId = msg.payload.threadId;
+          const req = {
+            kind: 'thread',
+            threadId,
+            sawSnapshot: false,
+            resumed: msg.payload?.afterSequence !== undefined,
+            deferredWork: Boolean(msg.payload?.acceptDeferredWork || msg.payload?.acceptDeferredTurns),
+          };
+          reqMap.set(key, req);
+          if (req.resumed) {
+            setTimeout(() => {
+              if (requestsBySocket.get(socketId)?.get(key) === req && !req.sawSnapshot && !hydratedThreads.has(`${socketId}:${threadId}`)) {
+                hydrateThread(socketId, threadId);
+              }
+            }, 300);
+          }
         } else if (msg.tag === 'orchestration.getOlderSettledThreads') {
           reqMap.set(key, { kind: 'olderSettled' });
         } else if (msg.tag === 'server.getConfig') {
           reqMap.set(key, { kind: 'serverConfig' });
         }
       } else if (msg._tag === 'Interrupt' && msg.requestId !== undefined) {
-        requestsBySocket.get(socketId)?.delete(String(msg.requestId));
+        const reqMap = requestsBySocket.get(socketId);
+        const key = String(msg.requestId);
+        const req = reqMap?.get(key);
+        if (req?.kind === 'thread') hydratedThreads.delete(`${socketId}:${req.threadId}`);
+        reqMap?.delete(key);
       }
       return;
     }
@@ -207,8 +327,8 @@ export function createStore(wsHook) {
 
       if (msg._tag === 'Chunk' && Array.isArray(msg.values)) {
         for (const v of msg.values) {
-          if (req.kind === 'shell') handleShellValue(socketId, v);
-          else if (req.kind === 'thread') handleThreadValue(socketId, req.threadId, v, at);
+          if (req.kind === 'shell') handleShellValue(socketId, v, req);
+          else if (req.kind === 'thread') handleThreadValue(socketId, req.threadId, v, at, req);
         }
       } else if (msg._tag === 'Exit') {
         reqMap.delete(String(msg.requestId));
@@ -293,6 +413,11 @@ export function createStore(wsHook) {
           t.deletedAt == null &&
           !t.lineage?.parentThreadId,
       );
+    },
+    async ensureShellHydrated() {
+      if (!wsHook) return;
+      const sockets = wsHook.listRpcSockets();
+      await Promise.all(sockets.map(({ id }) => hydrateShell(id, { force: true })));
     },
     async loadOlderSettled({ maxPages = 10, pageSize = 50 } = {}) {
       if (!wsHook) return { loaded: 0, errors: [] };

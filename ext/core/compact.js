@@ -213,8 +213,25 @@ export function decodeShellEnvelope(msg) {
 
 export function decodeThreadEnvelope(msg) {
   if (!isRecord(msg)) return msg;
-  if (msg.kind === 'snapshot' && Array.isArray(msg.ids) && isRecord(msg.projection)) {
-    resolveIdTable(msg.projection, msg.ids);
+  if (msg.kind === 'snapshot' && isRecord(msg.projection)) {
+    if (Array.isArray(msg.ids)) {
+      resolveIdTable(msg.projection, msg.ids);
+    }
+    if (msg.turnItemsOmitLocalVisible === true && Array.isArray(msg.projection.visibleTurnItems)) {
+      const threadId = msg.projection.thread?.id;
+      const local = msg.projection.visibleTurnItems
+        .filter(
+          (row) =>
+            isRecord(row) &&
+            isRecord(row.item) &&
+            (row.visibility === 'local' || (threadId && row.sourceThreadId === threadId)),
+        )
+        .map((row) => row.item);
+      if (local.length > 0) {
+        const existing = Array.isArray(msg.projection.turnItems) ? msg.projection.turnItems : [];
+        msg.projection = { ...msg.projection, turnItems: [...local, ...existing] };
+      }
+    }
   }
   return msg;
 }

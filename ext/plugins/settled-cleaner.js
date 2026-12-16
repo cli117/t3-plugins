@@ -326,6 +326,7 @@ export const settledCleanerPlugin = {
       ui.openModal('settled-cleaner', renderModal, () => {
         modalEl = null;
       });
+      void store.ensureShellHydrated();
     }
 
     const unsub = store.on('shell:change', () => {
