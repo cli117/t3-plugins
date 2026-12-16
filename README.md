@@ -88,6 +88,9 @@ export const myPlugin = {
   id: 'my-plugin',
   name: '我的插件',
   description: '插件说明',
+  // category: '效率', // 可选：左侧导航分组
+  // order: 50,       // 可选：排序权重（默认 100）
+  // icon: '<svg .../>', // 可选：14x14 内联 SVG
   defaultEnabled: true,
   settingsSchema: [
     { key: 'flag', label: '某开关', type: 'boolean', default: true },

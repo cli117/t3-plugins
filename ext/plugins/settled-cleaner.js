@@ -135,7 +135,7 @@ export const settledCleanerPlugin = {
         }
         if (modalEl) renderModal(modalEl);
       });
-      head.querySelector('[data-cfg]').addEventListener('click', () => ui.openSettings());
+      head.querySelector('[data-cfg]').addEventListener('click', () => ui.openSettings('settled-cleaner'));
       head.querySelector('[data-close]').addEventListener('click', () => ui.closeModal('settled-cleaner'));
       modal.appendChild(head);
 
