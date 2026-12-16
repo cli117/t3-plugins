@@ -135,7 +135,7 @@ export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming') {
     turn.startedAtMs !== null ? computeToolWaitMs(turn.toolIntervals, turn.startedAtMs, endMs) : 0;
   const activeGenMs = Math.max(0, wallMs - toolWaitMs);
   const ttftMs =
-    turn.firstTokenAtMs !== null && turn.startedAtMs !== null
+    turn.observedLive && turn.firstTokenAtMs !== null && turn.startedAtMs !== null
       ? Math.max(0, turn.firstTokenAtMs - turn.startedAtMs)
       : null;
 
@@ -319,7 +319,9 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
     }
     const turn = st.active;
     const tok = estimateTokens(text);
-    if (turn.firstTokenAtMs === null) turn.firstTokenAtMs = ts;
+    if (turn.observedLive && turn.firstTokenAtMs === null && turn.toolIntervals.size === 0) {
+      turn.firstTokenAtMs = ts;
+    }
     turn.estimatedTokens += tok;
 
     const continuingBurst =

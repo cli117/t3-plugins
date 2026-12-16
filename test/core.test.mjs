@@ -185,6 +185,81 @@ test('tpsTracker computes TTFT, merges parallel tool waits, avoids spikes, and h
   assert.ok(estimateTokens('你好世界') > estimateTokens('abcd'));
 });
 
+test('tpsTracker ignores late TTFT after mid-turn reload or prior tool calls', () => {
+  const tracker = createTpsTracker();
+  const t0 = Date.parse('2026-12-16T11:15:29.000Z');
+  const iso = (s) => new Date(t0 + s * 1000).toISOString();
+
+  // Mid-turn reload: snapshot sees already-running turn (observedLive = false).
+  tracker.onSnapshot('th-reload', {
+    thread: { id: 'th-reload' },
+    providerTurns: [{ id: 'pt-10', ordinal: 10, status: 'running', startedAt: iso(0), completedAt: null }],
+  });
+  // Final chunk arrives 179s later; must not be recorded as TTFT.
+  tracker.onDelta('th-reload', {
+    kind: 'text-delta',
+    target: 'message',
+    id: 'm10',
+    offset: 0,
+    chunk: 'done',
+    occurredAt: iso(179),
+  });
+  tracker.onEvent('th-reload', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(185),
+    payload: {
+      id: 'pt-10',
+      status: 'completed',
+      startedAt: iso(0),
+      completedAt: iso(185),
+      turnTokenUsage: { usageStatus: 'complete', inputTokens: 1000, cachedInputTokens: 900, outputTokens: 18500 },
+    },
+  });
+  const view = tracker.getView('th-reload', { nowMs: t0 + 186000, mode: 'streaming' }).current;
+  assert.equal(view.ttftSec, null);
+  assert.equal(view.tps, 100);
+
+  // Live turn where a tool call finishes before any visible text chunk arrives.
+  tracker.onEvent('th-tool', {
+    type: 'run.updated',
+    occurredAt: iso(0),
+    payload: { id: 'r1', status: 'running', startedAt: iso(0) },
+  });
+  tracker.onEvent('th-tool', {
+    type: 'turn-item.updated',
+    occurredAt: iso(5),
+    payload: { id: 'cmd-1', type: 'command_execution', status: 'running', startedAt: iso(5) },
+  });
+  tracker.onEvent('th-tool', {
+    type: 'turn-item.updated',
+    occurredAt: iso(10),
+    payload: { id: 'cmd-1', type: 'command_execution', status: 'completed', startedAt: iso(5), completedAt: iso(10) },
+  });
+  tracker.onDelta('th-tool', {
+    kind: 'text-delta',
+    target: 'message',
+    id: 'm1',
+    offset: 0,
+    chunk: 'reply',
+    occurredAt: iso(15),
+  });
+  tracker.onEvent('th-tool', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(16),
+    payload: {
+      id: 'pt-1',
+      status: 'completed',
+      startedAt: iso(0),
+      completedAt: iso(16),
+      turnTokenUsage: { usageStatus: 'complete', inputTokens: 500, cachedInputTokens: 0, outputTokens: 1100 },
+    },
+  });
+  const tv = tracker.getView('th-tool', { nowMs: t0 + 17000, mode: 'streaming' }).current;
+  assert.equal(tv.ttftSec, null);
+  assert.equal(tv.activeGenSec, 11);
+  assert.equal(tv.tps, 100);
+});
+
 test('classifySettledThread marks reasons and respects protection rules', () => {
   const nowMs = Date.parse('2026-12-16T00:00:00.000Z');
   const rules = { maxAgeDays: 7, keywords: 'test,测试', maxItems: 4, skipPinned: true, skipOpenPr: true };
