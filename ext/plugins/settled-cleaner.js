@@ -15,7 +15,7 @@ export const settledCleanerPlugin = {
   id: 'settled-cleaner',
   name: 'Settled 批量归档',
   description: '按超期天数、测试关键词与极短条目筛选 Settled 会话并一键批量归档（可随时在设置 → 已归档会话中恢复）。',
-  defaultEnabled: true,
+  defaultEnabled: false,
   settingsSchema: [
     {
       key: 'maxAgeDays',

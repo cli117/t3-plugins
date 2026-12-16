@@ -1,6 +1,6 @@
 # t3-plugins
 
-基于 T3 Code 桌面端官方 **「视图 → 使用自定义前端…」（Custom Frontend）** 能力实现的个人前端插件集。
+基于 T3 Code 桌面端官方 **「查看 → 使用自定义前端…」（Custom Frontend）** 能力实现的个人前端插件集。
 
 - **不 fork T3 Code、不拆改 `T3 Code (Beta).app`**，官方代码签名与自动更新完整保留。
 - 所有插件共享一个悬浮条与统一设置面板（Shadow DOM 样式隔离，可拖动、自适应深浅色），每个插件支持独立开关与配置项（持久化在 `localStorage`，支持导出/导入）。
@@ -14,7 +14,7 @@
    - **可选本机 Antigravity 子步思考统计**（`helper.mjs`，默认随 `--install` 安装）：只读解析本机 `antigravity-acp/conversations/<id>.db` 的 `gen_metadata` 数值字段（`output/thinking/response` Token、`timeToFirstToken`、`streamingDuration`），在思考与调工具阶段按每个子调用实时刷新 TPS；未安装或查看远程环境时自动静默回退到纯前端模式。
    - 点击胶囊查看流式速度、含首字速度、最近一步速度（原生子步模式下）、TTFT、流式/工具耗时、输出/思考/输入/缓存 Token、缓存命中率、上下文占比及最近 10 次回合。
    - 支持配置计算口径（仅活跃流式 / 含首字）、胶囊展示项、流式停顿分段阈值与本机子步统计开关。
-2. **Settled 批量归档（`settled-cleaner`）**
+2. **Settled 批量归档（`settled-cleaner`，默认关闭）**
    - 入口位于设置弹窗的「Settled 批量归档」卡片内（不占用悬浮条空间）。
    - 按「超期天数」「标题关键词」「极短条目数」筛选 Settled 会话，支持点击「加载更早」分页拉取历史 Settled；连接多个环境时自动显示所属环境标签并提供按环境筛选。
    - 自动跳过当前会话、运行中、后台任务、等待确认，以及（可开关）置顶与存在未关闭 PR 的会话。
@@ -34,7 +34,7 @@ node sync.mjs --install --no-helper
 ```
 
 然后在 T3 Code 桌面端顶部菜单选择：
-**视图 → 使用自定义前端…**（`View → Use Custom Frontend…`），填入目录：
+**查看 → 使用自定义前端…**（`View → Use Custom Frontend…`），填入目录：
 `~/.t3/custom-frontend`（需填写绝对路径，如 `/Users/<你的用户名>/.t3/custom-frontend`）。
 
 之后无需在重启电脑或 T3 更新后手动重跑脚本（`launchd` 会自动开机自启并在 T3 更新或 `ext/`、`helper.mjs` 改动时自动同步）。常用命令：
