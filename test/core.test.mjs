@@ -74,7 +74,7 @@ test('parseRoute extracts threadId across T3 route patterns and desktop hash his
   assert.equal(getRoutePath({ pathname: '/env1/th9', hash: '' }, false), '/env1/th9');
 });
 
-test('tpsTracker computes TTFT, excludes tool pause, avoids mirror double count, and calibrates on exact usage', () => {
+test('tpsTracker computes TTFT, merges parallel tool waits, avoids spikes, and holds previous TPS', () => {
   const tracker = createTpsTracker({ burstGapMs: 2500 });
   const t0 = Date.parse('2026-12-16T00:00:00.000Z');
   const iso = (offsetMs) => new Date(t0 + offsetMs).toISOString();
@@ -85,67 +85,71 @@ test('tpsTracker computes TTFT, excludes tool pause, avoids mirror double count,
     providerInstanceId: 'codex',
     payload: { id: 'r1', status: 'running', startedAt: iso(0), modelSelection: { model: 'gpt-5' } },
   });
+  // Huge first batched chunk should not cause an immediate spike.
   tracker.onDelta('th-1', {
     kind: 'text-delta',
     target: 'message',
     id: 'm1',
     mirrorItemId: 'item-m1',
     offset: 0,
-    chunk: 'hello world ',
+    chunk: 'a'.repeat(400),
     occurredAt: iso(1000),
   });
-  // Mirrored turn-item delta should be ignored.
+  // Unconfirmed turn-item delta and mirrored delta must be ignored.
   tracker.onDelta('th-1', {
     kind: 'text-delta',
     target: 'turn-item',
-    id: 'item-m1',
+    id: 'item-unknown',
     offset: 0,
-    chunk: 'hello world ',
-    occurredAt: iso(1000),
+    chunk: 'b'.repeat(400),
+    occurredAt: iso(1100),
+  });
+  assert.equal(tracker.getView('th-1', { nowMs: t0 + 1100 }).current.tps, null);
+
+  // Two more streaming chunks over 1.2s total.
+  tracker.onDelta('th-1', {
+    kind: 'text-delta',
+    target: 'message',
+    id: 'm1',
+    offset: 400,
+    chunk: 'x'.repeat(100),
+    occurredAt: iso(1600),
   });
   tracker.onDelta('th-1', {
     kind: 'text-delta',
     target: 'message',
     id: 'm1',
-    mirrorItemId: 'item-m1',
-    offset: 12,
-    chunk: 'more tokens here',
-    occurredAt: iso(2000),
+    offset: 500,
+    chunk: 'y'.repeat(100),
+    occurredAt: iso(2200),
   });
-  // Duplicate full message update should not double count.
-  tracker.onEvent('th-1', {
-    type: 'message.updated',
-    occurredAt: iso(2000),
-    payload: { id: 'm1', role: 'assistant', text: 'hello world more tokens here', streaming: true },
-  });
+  const live = tracker.getView('th-1', { nowMs: t0 + 2200 }).current;
+  assert.equal(live.estimated, true);
+  assert.ok(live.tps > 20 && live.tps < 100, `expected steady live tps, got ${live.tps}`);
 
-  // Tool call pauses streaming for 5 seconds.
+  // Two overlapping parallel tool calls covering [2000, 7000] = 5s total.
   tracker.onEvent('th-1', {
     type: 'turn-item.updated',
     occurredAt: iso(2000),
-    payload: { id: 'tool-1', type: 'command_execution', status: 'running' },
+    payload: { id: 'tool-1', type: 'command_execution', status: 'running', startedAt: iso(2000) },
   });
-
-  // Second burst: 1 second.
-  tracker.onDelta('th-1', {
-    kind: 'text-delta',
-    target: 'message',
-    id: 'm1',
-    offset: 28,
-    chunk: 'final ',
+  tracker.onEvent('th-1', {
+    type: 'turn-item.updated',
+    occurredAt: iso(3000),
+    payload: { id: 'tool-2', type: 'file_search', status: 'running', startedAt: iso(3000) },
+  });
+  tracker.onEvent('th-1', {
+    type: 'turn-item.updated',
+    occurredAt: iso(5000),
+    payload: { id: 'tool-2', type: 'file_search', status: 'completed', startedAt: iso(3000), completedAt: iso(5000) },
+  });
+  tracker.onEvent('th-1', {
+    type: 'turn-item.updated',
     occurredAt: iso(7000),
-  });
-  tracker.onDelta('th-1', {
-    kind: 'text-delta',
-    target: 'message',
-    id: 'm1',
-    offset: 34,
-    chunk: 'answer',
-    occurredAt: iso(8000),
-    done: true,
+    payload: { id: 'tool-1', type: 'command_execution', status: 'completed', startedAt: iso(2000), completedAt: iso(7000) },
   });
 
-  // Exact completion usage: 100 output tokens across 2s of active streaming (1s + 1s).
+  // Exact completion: wall 8s - tool 5s = 3s activeGen; minus 1s TTFT = 2s streaming; 100 tok -> 50 tok/s.
   tracker.onEvent('th-1', {
     type: 'provider-turn.updated',
     occurredAt: iso(8000),
@@ -159,13 +163,25 @@ test('tpsTracker computes TTFT, excludes tool pause, avoids mirror double count,
     },
   });
 
-  const { current } = tracker.getView('th-1', { nowMs: t0 + 9000, mode: 'streaming' });
-  assert.equal(current.estimated, false);
-  assert.equal(current.ttftSec, 1);
-  assert.equal(current.streamingSec, 2);
-  assert.equal(current.tps, 50);
-  assert.ok(Math.abs(current.overallTps - 100 / 3) < 0.01);
-  assert.ok(Math.abs(current.cacheHitRate - 0.2) < 0.001);
+  const done = tracker.getView('th-1', { nowMs: t0 + 9000, mode: 'streaming' });
+  assert.equal(done.current.estimated, false);
+  assert.equal(done.current.ttftSec, 1);
+  assert.equal(done.current.toolWaitSec, 5);
+  assert.equal(done.current.activeGenSec, 3);
+  assert.equal(done.current.tps, 50);
+  assert.ok(Math.abs(done.current.overallTps - 100 / 3) < 0.01);
+  assert.ok(Math.abs(done.current.cacheHitRate - 0.2) < 0.001);
+
+  // Starting a new turn holds previous TPS in display instead of flickering to null.
+  tracker.onEvent('th-1', {
+    type: 'run.updated',
+    occurredAt: iso(10000),
+    payload: { id: 'r2', status: 'running', startedAt: iso(10000) },
+  });
+  const next = tracker.getView('th-1', { nowMs: t0 + 10200 });
+  assert.equal(next.current.tps, null);
+  assert.equal(next.display.tps, 50);
+  assert.equal(next.display.holdingPrev, true);
   assert.ok(estimateTokens('你好世界') > estimateTokens('abcd'));
 });
 

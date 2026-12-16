@@ -12,8 +12,14 @@ const NON_TEXT_PAUSE_TYPES = new Set([
 ]);
 
 const TEXT_ITEM_TYPES = new Set(['reasoning', 'proposed_plan']);
-const TERMINAL_TURN_STATUSES = new Set(['completed', 'interrupted', 'failed', 'cancelled']);
+const ACTIVE_ITEM_STATUSES = new Set(['pending', 'running', 'waiting']);
+const TERMINAL_ITEM_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
 const DEFAULT_BURST_GAP_MS = 2500;
+const MIN_LIVE_MS = 1000;
+const MIN_LIVE_TOKENS = 15;
+const MIN_LIVE_CHUNKS = 2;
+const EMA_ALPHA = 0.28;
+const EMA_INTERVAL_MS = 400;
 const MAX_HISTORY_PER_THREAD = 10;
 
 export function parseIsoMs(value, fallback = null) {
@@ -58,8 +64,14 @@ function emptyTurn(id, meta) {
     completedAtMs: null,
     burstStartMs: null,
     burstLastMs: null,
-    streamingMs: 0,
+    liveStreamMs: 0,
     estimatedTokens: 0,
+    postFirstTokens: 0,
+    streamChunkCount: 0,
+    smoothedLiveTps: null,
+    lastEmaAtMs: 0,
+    activeToolIds: new Set(),
+    toolIntervals: new Map(),
     outputTokens: null,
     reasoningTokens: null,
     inputTokens: null,
@@ -72,63 +84,94 @@ function emptyTurn(id, meta) {
   };
 }
 
+function cloneTurn(turn) {
+  return {
+    ...turn,
+    activeToolIds: new Set(turn.activeToolIds),
+    toolIntervals: new Map(
+      [...turn.toolIntervals.entries()].map(([k, v]) => [k, { ...v }]),
+    ),
+  };
+}
+
 function flushBurst(turn) {
   if (turn.burstStartMs !== null && turn.burstLastMs !== null) {
-    turn.streamingMs += Math.max(0, turn.burstLastMs - turn.burstStartMs);
+    turn.liveStreamMs += Math.max(0, turn.burstLastMs - turn.burstStartMs);
   }
   turn.burstStartMs = null;
   turn.burstLastMs = null;
 }
 
-export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming', burstGapMs = DEFAULT_BURST_GAP_MS) {
+export function computeToolWaitMs(toolIntervals, clampStart, clampEnd) {
+  if (!toolIntervals || toolIntervals.size === 0 || clampEnd <= clampStart) return 0;
+  const spans = [];
+  for (const { startMs, endMs } of toolIntervals.values()) {
+    const s = Math.max(clampStart, startMs);
+    const e = Math.min(clampEnd, endMs ?? clampEnd);
+    if (e > s) spans.push([s, e]);
+  }
+  if (spans.length === 0) return 0;
+  spans.sort((a, b) => a[0] - b[0]);
+  let total = 0;
+  let [curS, curE] = spans[0];
+  for (let i = 1; i < spans.length; i++) {
+    const [s, e] = spans[i];
+    if (s <= curE) {
+      if (e > curE) curE = e;
+    } else {
+      total += curE - curS;
+      curS = s;
+      curE = e;
+    }
+  }
+  return total + (curE - curS);
+}
+
+export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming') {
   if (!turn) return null;
-  const liveEnd =
-    turn.phase === 'streaming' && turn.burstLastMs !== null
-      ? Math.min(Math.max(turn.burstLastMs, nowMs), turn.burstLastMs + burstGapMs)
-      : turn.burstLastMs;
-  const activeBurst =
-    turn.burstStartMs !== null && liveEnd !== null
-      ? Math.max(0, liveEnd - turn.burstStartMs)
-      : 0;
-  const streamingMs = turn.streamingMs + activeBurst;
-  const streamingSec = streamingMs / 1000;
-  const ttftSec =
+  const endMs = turn.completedAtMs ?? nowMs;
+  const wallMs = turn.startedAtMs !== null ? Math.max(0, endMs - turn.startedAtMs) : 0;
+  const toolWaitMs =
+    turn.startedAtMs !== null ? computeToolWaitMs(turn.toolIntervals, turn.startedAtMs, endMs) : 0;
+  const activeGenMs = Math.max(0, wallMs - toolWaitMs);
+  const ttftMs =
     turn.firstTokenAtMs !== null && turn.startedAtMs !== null
-      ? Math.max(0, (turn.firstTokenAtMs - turn.startedAtMs) / 1000)
+      ? Math.max(0, turn.firstTokenAtMs - turn.startedAtMs)
       : null;
 
-  const wallSec =
-    turn.startedAtMs !== null
-      ? Math.max(0, ((turn.completedAtMs ?? nowMs) - turn.startedAtMs) / 1000)
-      : null;
-  const activeTotalSec =
-    ttftSec !== null ? ttftSec + streamingSec : streamingSec > 0 ? streamingSec : wallSec;
+  const wallSec = turn.startedAtMs !== null ? wallMs / 1000 : null;
+  const toolWaitSec = toolWaitMs / 1000;
+  const activeGenSec = activeGenMs / 1000;
+  const ttftSec = ttftMs !== null ? ttftMs / 1000 : null;
 
-  const hasExact = typeof turn.outputTokens === 'number' && turn.outputTokens > 0;
-  const tokens = turn.exact
-    ? turn.outputTokens
-    : hasExact
-      ? Math.max(turn.outputTokens, turn.estimatedTokens)
-      : turn.estimatedTokens;
-  const isExact = turn.exact && hasExact && turn.observedLive && (streamingSec >= 0.05 || (activeTotalSec ?? 0) >= 0.05);
+  const hasExact = turn.exact && typeof turn.outputTokens === 'number' && turn.outputTokens > 0;
+  const liveStreamSec =
+    (turn.liveStreamMs +
+      (turn.burstStartMs !== null && turn.burstLastMs !== null
+        ? Math.max(0, turn.burstLastMs - turn.burstStartMs)
+        : 0)) /
+    1000;
 
   let streamingTps = null;
-  if (tokens > 0 && streamingSec >= 0.05) {
-    streamingTps = tokens / streamingSec;
-  }
   let overallTps = null;
-  if (tokens > 0 && activeTotalSec !== null && activeTotalSec >= 0.05) {
-    overallTps = tokens / activeTotalSec;
+  let estimated = true;
+
+  if (hasExact && activeGenSec >= 0.1) {
+    overallTps = turn.outputTokens / activeGenSec;
+    if (ttftSec !== null && activeGenSec > ttftSec + 0.2) {
+      streamingTps = turn.outputTokens / (activeGenSec - ttftSec);
+    } else {
+      streamingTps = overallTps;
+    }
+    estimated = false;
+  } else if (turn.smoothedLiveTps !== null) {
+    streamingTps = turn.smoothedLiveTps;
+    const denom = ttftSec !== null ? ttftSec + Math.max(liveStreamSec, 0.1) : Math.max(liveStreamSec, 0.1);
+    overallTps = turn.estimatedTokens / denom;
+    estimated = true;
   }
 
-  let primaryTps = mode === 'overall' ? overallTps : streamingTps;
-  if (primaryTps === null && mode === 'streaming' && !turn.observedLive) {
-    primaryTps = overallTps;
-  }
-  if (primaryTps === null && hasExact && streamingSec < 0.05) {
-    primaryTps = overallTps;
-  }
-
+  const primaryTps = mode === 'overall' ? overallTps : streamingTps;
   const totalInput =
     typeof turn.inputTokens === 'number' && typeof turn.cachedInputTokens === 'number'
       ? Math.max(turn.inputTokens, turn.cachedInputTokens)
@@ -148,13 +191,14 @@ export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming', bur
     tps: primaryTps,
     streamingTps,
     overallTps,
-    estimated: !isExact,
+    estimated,
     observedLive: turn.observedLive,
     phase: turn.phase,
     status: turn.status,
     ttftSec,
-    streamingSec,
-    activeTotalSec,
+    streamingSec: hasExact ? (ttftSec !== null && activeGenSec > ttftSec + 0.2 ? activeGenSec - ttftSec : activeGenSec) : liveStreamSec,
+    activeGenSec,
+    toolWaitSec,
     wallSec,
     outputTokens: hasExact ? turn.outputTokens : Math.round(turn.estimatedTokens),
     reasoningTokens: turn.reasoningTokens,
@@ -193,9 +237,10 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
   }
 
   function recordHistory(st, turn) {
+    const snap = cloneTurn(turn);
     const idx = st.history.findIndex((t) => t.id === turn.id);
-    if (idx !== -1) st.history[idx] = { ...turn };
-    else st.history.unshift({ ...turn });
+    if (idx !== -1) st.history[idx] = snap;
+    else st.history.unshift(snap);
     if (st.history.length > MAX_HISTORY_PER_THREAD) {
       st.history.length = MAX_HISTORY_PER_THREAD;
     }
@@ -225,6 +270,24 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
     }
   }
 
+  function updateToolInterval(turn, item, ts) {
+    const prev = turn.toolIntervals.get(item.id);
+    const startMs = parseIsoMs(item.startedAt, prev?.startMs ?? ts);
+    if (ACTIVE_ITEM_STATUSES.has(item.status)) {
+      turn.activeToolIds.add(item.id);
+      turn.toolIntervals.set(item.id, { startMs, endMs: null });
+      flushBurst(turn);
+      turn.phase = 'tool';
+    } else if (TERMINAL_ITEM_STATUSES.has(item.status)) {
+      turn.activeToolIds.delete(item.id);
+      const endMs = parseIsoMs(item.completedAt || item.updatedAt, ts);
+      turn.toolIntervals.set(item.id, { startMs, endMs: Math.max(startMs, endMs) });
+      if (turn.activeToolIds.size === 0 && turn.phase === 'tool') {
+        turn.phase = 'waiting';
+      }
+    }
+  }
+
   function ensureActiveTurn(st, id, ts, meta = {}) {
     if (st.active && st.active.id === id) {
       if (meta.model) st.active.model = meta.model;
@@ -250,45 +313,66 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
   function addChunk(st, text, ts) {
     if (!text) return;
     if (!st.active || st.active.phase === 'done') {
-      const syntheticId = `live:${ts}`;
-      ensureActiveTurn(st, syntheticId, st.latestRunStartMs ?? ts, {
+      ensureActiveTurn(st, `live:${ts}`, st.latestRunStartMs ?? ts, {
         startedAtMs: st.latestRunStartMs ?? ts,
       });
     }
     const turn = st.active;
+    const tok = estimateTokens(text);
     if (turn.firstTokenAtMs === null) turn.firstTokenAtMs = ts;
-    if (turn.burstStartMs !== null && turn.burstLastMs !== null) {
-      if (ts - turn.burstLastMs <= burstGapMs && turn.phase === 'streaming') {
-        turn.burstLastMs = Math.max(turn.burstLastMs, ts);
-      } else {
-        flushBurst(turn);
-        turn.burstStartMs = ts;
-        turn.burstLastMs = ts;
-      }
+    turn.estimatedTokens += tok;
+
+    const continuingBurst =
+      turn.burstStartMs !== null &&
+      turn.burstLastMs !== null &&
+      turn.phase === 'streaming' &&
+      ts - turn.burstLastMs <= burstGapMs;
+
+    if (continuingBurst) {
+      turn.burstLastMs = Math.max(turn.burstLastMs, ts);
+      turn.postFirstTokens += tok;
+      turn.streamChunkCount++;
     } else {
+      // Exclude the first batched chunk of each burst from the speed numerator;
+      // its generation happened before this burst timestamp.
+      flushBurst(turn);
       turn.burstStartMs = ts;
       turn.burstLastMs = ts;
     }
     turn.phase = 'streaming';
-    turn.estimatedTokens += estimateTokens(text);
-  }
 
-  function pauseBurst(st, phase = 'tool') {
-    if (!st.active || st.active.phase === 'done') return;
-    flushBurst(st.active);
-    if (phase === 'tool' || st.active.phase === 'streaming') {
-      st.active.phase = phase;
+    const liveMs = turn.liveStreamMs + Math.max(0, turn.burstLastMs - turn.burstStartMs);
+    if (
+      turn.activeToolIds.size === 0 &&
+      liveMs >= MIN_LIVE_MS &&
+      turn.postFirstTokens >= MIN_LIVE_TOKENS &&
+      turn.streamChunkCount >= MIN_LIVE_CHUNKS &&
+      (turn.smoothedLiveTps === null || ts - turn.lastEmaAtMs >= EMA_INTERVAL_MS)
+    ) {
+      const raw = turn.postFirstTokens / (liveMs / 1000);
+      turn.smoothedLiveTps =
+        turn.smoothedLiveTps === null
+          ? raw
+          : turn.smoothedLiveTps * (1 - EMA_ALPHA) + raw * EMA_ALPHA;
+      turn.lastEmaAtMs = ts;
     }
   }
 
   function finishTurn(st, turn, status, ts) {
     flushBurst(turn);
+    for (const id of turn.activeToolIds) {
+      const span = turn.toolIntervals.get(id);
+      if (span && span.endMs === null) span.endMs = Math.max(span.startMs, ts);
+    }
+    turn.activeToolIds.clear();
     turn.status = status;
     turn.phase = 'done';
     if (turn.completedAtMs === null || ts > turn.completedAtMs) {
       turn.completedAtMs = ts;
     }
-    recordHistory(st, turn);
+    if (turn.outputTokens !== null || turn.smoothedLiveTps !== null) {
+      recordHistory(st, turn);
+    }
   }
 
   return {
@@ -306,12 +390,21 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
           }
         }
       }
+      const toolsByTurnId = new Map();
       if (Array.isArray(projection?.turnItems)) {
         for (const item of projection.turnItems) {
           if (!item?.id) continue;
           if (item.type) st.turnItemTypes.set(item.id, item.type);
           if (typeof item.text === 'string') st.charLenById.set(`item:${item.id}`, item.text.length);
           if (typeof item.markdown === 'string') st.charLenById.set(`item:${item.id}`, item.markdown.length);
+          if (NON_TEXT_PAUSE_TYPES.has(item.type) && item.providerTurnId) {
+            let list = toolsByTurnId.get(item.providerTurnId);
+            if (!list) {
+              list = [];
+              toolsByTurnId.set(item.providerTurnId, list);
+            }
+            list.push(item);
+          }
         }
       }
       if (Array.isArray(projection?.providerThreads)) {
@@ -338,7 +431,14 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
           turn.observedLive = false;
           turn.status = pt.status || 'completed';
           turn.completedAtMs = completedAtMs;
-          turn.phase = TERMINAL_TURN_STATUSES.has(turn.status) ? 'done' : 'waiting';
+          turn.phase = TERMINAL_ITEM_STATUSES.has(turn.status) ? 'done' : 'waiting';
+          for (const item of toolsByTurnId.get(pt.id) || []) {
+            updateToolInterval(turn, item, startedAtMs ?? at);
+          }
+          if (TERMINAL_ITEM_STATUSES.has(turn.status)) {
+            turn.activeToolIds.clear();
+            turn.phase = 'done';
+          }
           applyUsage(turn, pt);
           st.seenTurns.add(pt.id);
           if (turn.phase === 'done') {
@@ -348,7 +448,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
           }
         }
         if (!st.active && st.history.length > 0) {
-          st.active = { ...st.history[0] };
+          st.active = cloneTurn(st.history[0]);
         }
       }
     },
@@ -364,26 +464,30 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         const chunk = typeof delta.chunk === 'string' ? delta.chunk : '';
         const end = offset + chunk.length;
         if (end > prev) {
-          const fresh = chunk.slice(Math.max(0, prev - offset));
           st.charLenById.set(key, end);
-          addChunk(st, fresh, ts);
+          addChunk(st, chunk.slice(Math.max(0, prev - offset)), ts);
         }
-        if (delta.done === true) pauseBurst(st, 'waiting');
+        if (delta.done === true && st.active && st.active.phase === 'streaming') {
+          flushBurst(st.active);
+          st.active.phase = 'waiting';
+        }
       } else if (delta.target === 'turn-item') {
         if (st.ignoredMirrorIds.has(delta.id)) return;
         const itemType = st.turnItemTypes.get(delta.id);
-        if (itemType && !TEXT_ITEM_TYPES.has(itemType)) return;
+        if (!TEXT_ITEM_TYPES.has(itemType)) return;
         const key = `item:${delta.id}`;
         const prev = st.charLenById.get(key) ?? 0;
         const offset = typeof delta.offset === 'number' ? delta.offset : prev;
         const chunk = typeof delta.chunk === 'string' ? delta.chunk : '';
         const end = offset + chunk.length;
         if (end > prev) {
-          const fresh = chunk.slice(Math.max(0, prev - offset));
           st.charLenById.set(key, end);
-          addChunk(st, fresh, ts);
+          addChunk(st, chunk.slice(Math.max(0, prev - offset)), ts);
         }
-        if (delta.done === true) pauseBurst(st, 'waiting');
+        if (delta.done === true && st.active && st.active.phase === 'streaming') {
+          flushBurst(st.active);
+          st.active.phase = 'waiting';
+        }
       }
     },
 
@@ -416,7 +520,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
               startedAtMs: st.latestRunStartMs,
             });
           }
-        } else if (TERMINAL_TURN_STATUSES.has(payload.status)) {
+        } else if (TERMINAL_ITEM_STATUSES.has(payload.status)) {
           st.latestRunStartMs = null;
           if (st.active && st.active.phase !== 'done') {
             finishTurn(st, st.active, payload.status, parseIsoMs(payload.completedAt, ts));
@@ -440,19 +544,18 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
           if (startedAtMs < turn.startedAtMs && (turn.firstTokenAtMs === null || startedAtMs <= turn.firstTokenAtMs)) {
             turn.startedAtMs = startedAtMs;
           }
-        } else if (!TERMINAL_TURN_STATUSES.has(payload.status)) {
+        } else if (!TERMINAL_ITEM_STATUSES.has(payload.status)) {
           turn = ensureActiveTurn(st, ptId, startedAtMs, {
             model: payload.model || st.model,
             provider: st.provider,
             startedAtMs,
           });
         } else {
-          // Late usage update for an already-recorded turn.
           const hist = st.history.find((h) => h.id === ptId);
           if (hist) {
             applyUsage(hist, payload);
             if (payload.completedAt) hist.completedAtMs = parseIsoMs(payload.completedAt, hist.completedAtMs);
-            if (st.active && st.active.id === ptId) st.active = { ...hist };
+            if (st.active && st.active.id === ptId) st.active = cloneTurn(hist);
             return;
           }
           turn = emptyTurn(ptId, {
@@ -465,7 +568,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         }
         if (payload.model) turn.model = payload.model;
         applyUsage(turn, payload);
-        if (TERMINAL_TURN_STATUSES.has(payload.status)) {
+        if (TERMINAL_ITEM_STATUSES.has(payload.status)) {
           finishTurn(st, turn, payload.status, parseIsoMs(payload.completedAt, ts));
         }
         return;
@@ -476,11 +579,13 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         const key = `msg:${payload.id}`;
         const prev = st.charLenById.get(key) ?? 0;
         if (typeof payload.text === 'string' && payload.text.length > prev) {
-          const fresh = payload.text.slice(prev);
           st.charLenById.set(key, payload.text.length);
-          addChunk(st, fresh, parseIsoMs(payload.updatedAt, ts));
+          addChunk(st, payload.text.slice(prev), parseIsoMs(payload.updatedAt, ts));
         }
-        if (payload.streaming === false) pauseBurst(st, 'waiting');
+        if (payload.streaming === false && st.active && st.active.phase === 'streaming') {
+          flushBurst(st.active);
+          st.active.phase = 'waiting';
+        }
         return;
       }
 
@@ -488,7 +593,9 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         if (!payload.id) return;
         if (payload.type) st.turnItemTypes.set(payload.id, payload.type);
         if (NON_TEXT_PAUSE_TYPES.has(payload.type)) {
-          pauseBurst(st, 'tool');
+          if (st.active && st.active.phase !== 'done') {
+            updateToolInterval(st.active, payload, ts);
+          }
           return;
         }
         if (st.ignoredMirrorIds.has(payload.id)) return;
@@ -497,28 +604,40 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
           const text = typeof payload.text === 'string' ? payload.text : payload.markdown;
           const prev = st.charLenById.get(key) ?? 0;
           if (typeof text === 'string' && text.length > prev) {
-            const fresh = text.slice(prev);
             st.charLenById.set(key, text.length);
-            addChunk(st, fresh, parseIsoMs(payload.updatedAt, ts));
+            addChunk(st, text.slice(prev), parseIsoMs(payload.updatedAt, ts));
           }
-          if (payload.streaming === false) pauseBurst(st, 'waiting');
+          if (payload.streaming === false && st.active && st.active.phase === 'streaming') {
+            flushBurst(st.active);
+            st.active.phase = 'waiting';
+          }
         }
       }
     },
 
     getView(threadId, { nowMs = Date.now(), mode = 'streaming' } = {}) {
       const st = threads.get(threadId);
-      if (!st) return { current: null, history: [] };
+      if (!st) return { current: null, history: [], display: null };
       const withCtx = (turn) =>
         turn && turn.usedTokens === null && st.contextUsage
           ? { ...turn, usedTokens: st.contextUsage.usedTokens, maxTokens: st.contextUsage.maxTokens }
           : turn;
-      const current = computeMetrics(withCtx(st.active), nowMs, mode, burstGapMs);
+      const current = computeMetrics(withCtx(st.active), nowMs, mode);
       const history = st.history.map((h) => ({
         id: h.id,
-        ...computeMetrics(h, nowMs, mode, burstGapMs),
+        ...computeMetrics(h, nowMs, mode),
       }));
-      return { current, history };
+
+      let display = null;
+      if (current && current.tps !== null) {
+        display = { tps: current.tps, estimated: current.estimated, holdingPrev: false };
+      } else {
+        const prev = history.find((h) => h.tps !== null);
+        if (prev) {
+          display = { tps: prev.tps, estimated: prev.estimated, holdingPrev: true };
+        }
+      }
+      return { current, history, display };
     },
   };
 }

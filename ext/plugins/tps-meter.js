@@ -1,8 +1,8 @@
 import { createTpsTracker } from './tps-core.js';
 
-function fmtTps(v, estimated) {
+function fmtTps(v, estimated, digits = 1) {
   if (typeof v !== 'number' || !Number.isFinite(v)) return '-- tok/s';
-  return `${estimated ? '~' : ''}${v.toFixed(1)} tok/s`;
+  return `${estimated ? '~' : ''}${digits === 0 ? Math.round(v) : v.toFixed(digits)} tok/s`;
 }
 
 function fmtSec(v) {
@@ -79,19 +79,21 @@ export const tpsMeterPlugin = {
         el.innerHTML = `<div class="empty">请先打开一个会话</div>`;
         return;
       }
-      const { current, history } = tracker.getView(threadId, { mode: settings.mode });
+      const { current, history, display } = tracker.getView(threadId, { mode: settings.mode });
       if (!current) {
         el.innerHTML = `<div class="empty">等待本会话产生输出…</div>`;
         return;
       }
       const badgeClass = !current.estimated ? 'ok' : current.phase === 'streaming' ? 'accent' : 'warn';
       const badgeText = !current.estimated
-        ? '精确校准'
-        : current.phase === 'streaming'
-          ? '流式估算中'
-          : current.observedLive
-            ? '估算'
-            : '历史总耗时';
+        ? current.observedLive
+          ? '精确校准'
+          : '历史已校准'
+        : display?.holdingPrev
+          ? '等待中 · 暂显上轮'
+          : current.phase === 'streaming'
+            ? '流式平滑估算'
+            : '估算';
       const header = document.createElement('div');
       header.className = 'between';
       const titleWrap = document.createElement('div');
@@ -121,7 +123,10 @@ export const tpsMeterPlugin = {
         ['流式速度', fmtTps(current.streamingTps, current.estimated)],
         ['含首字速度', fmtTps(current.overallTps, current.estimated)],
         ['首字耗时 (TTFT)', fmtSec(current.ttftSec)],
-        ['活跃流式耗时', current.observedLive ? fmtSec(current.streamingSec) : fmtSec(current.wallSec)],
+        [
+          '有效生成 / 工具耗时',
+          `${fmtSec(current.activeGenSec)} / ${fmtSec(current.toolWaitSec)}`,
+        ],
         ['输出 Token', fmtInt(current.outputTokens)],
         ['思考 Token', fmtInt(current.reasoningTokens)],
         ['输入 / 缓存', `${fmtInt(current.inputTokens)} / ${fmtInt(current.cachedInputTokens)}`],
@@ -163,7 +168,10 @@ export const tpsMeterPlugin = {
       }
     }
 
+    let dirty = false;
+
     function render() {
+      dirty = false;
       const threadId = currentThreadId();
       if (!threadId) {
         dot.className = 'dot';
@@ -172,14 +180,14 @@ export const tpsMeterPlugin = {
         if (ui.isPopoverOpen('tps-meter')) ui.updatePopover('tps-meter', renderPopover);
         return;
       }
-      const { current } = tracker.getView(threadId, { mode: settings.mode });
+      const { current, display } = tracker.getView(threadId, { mode: settings.mode });
       if (!current) {
         dot.className = 'dot';
         label.textContent = '-- tok/s';
         stopTick();
       } else {
         dot.className = `dot ${current.phase === 'done' ? '' : current.phase}`;
-        const parts = [fmtTps(current.tps, current.estimated)];
+        const parts = [fmtTps(display?.tps ?? null, display?.estimated ?? true, 0)];
         if (settings.showTtft && current.ttftSec !== null) {
           parts.push(`TTFT ${fmtSec(current.ttftSec)}`);
         }
@@ -187,15 +195,25 @@ export const tpsMeterPlugin = {
           parts.push(`${current.contextPct.toFixed(0)}%`);
         }
         label.textContent = parts.join(' · ');
-        if (current.phase === 'streaming') startTick();
-        else stopTick();
+        if (current.phase === 'streaming' || current.phase === 'waiting' || current.phase === 'tool') {
+          startTick();
+        } else {
+          stopTick();
+        }
       }
       if (ui.isPopoverOpen('tps-meter')) ui.updatePopover('tps-meter', renderPopover);
     }
 
+    function scheduleRender() {
+      dirty = true;
+      startTick();
+    }
+
     function startTick() {
       if (tickTimer !== null) return;
-      tickTimer = setInterval(render, 250);
+      tickTimer = setInterval(() => {
+        if (dirty || ui.isPopoverOpen('tps-meter')) render();
+      }, 500);
     }
 
     function stopTick() {
@@ -215,11 +233,14 @@ export const tpsMeterPlugin = {
       }),
       store.on('thread:delta', ({ threadId, delta, at }) => {
         tracker.onDelta(threadId, delta, at);
-        if (threadId === currentThreadId()) render();
+        if (threadId === currentThreadId()) scheduleRender();
       }),
       store.on('thread:event', ({ threadId, event, at }) => {
         tracker.onEvent(threadId, event, at);
-        if (threadId === currentThreadId()) render();
+        if (threadId === currentThreadId()) {
+          if (event.type === 'provider-turn.updated' || event.type === 'run.updated') render();
+          else scheduleRender();
+        }
       }),
       store.on('route:change', render),
     ];
