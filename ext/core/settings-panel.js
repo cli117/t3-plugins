@@ -381,6 +381,7 @@ export function createUiHost({ config, store, plugins }) {
   shadow.appendChild(backdrop);
 
   const slotNodes = new Map();
+  const cardActions = new Map();
   let activePopoverId = null;
   let activeModalId = null;
   let modalOnClose = null;
@@ -591,6 +592,14 @@ export function createUiHost({ config, store, plugins }) {
         }
         const actions = document.createElement('div');
         actions.className = 'row';
+        const cardAction = cardActions.get(def.id);
+        if (cardAction) {
+          const openBtn = document.createElement('button');
+          openBtn.className = 'btn primary';
+          openBtn.textContent = cardAction.label;
+          openBtn.addEventListener('click', cardAction.onClick);
+          actions.appendChild(openBtn);
+        }
         const resetBtn = document.createElement('button');
         resetBtn.className = 'btn';
         resetBtn.textContent = '恢复默认';
@@ -711,6 +720,10 @@ export function createUiHost({ config, store, plugins }) {
         slotNodes.set(id, node);
         slotsEl.appendChild(node);
       }
+    },
+    setCardAction(id, action) {
+      if (action) cardActions.set(id, action);
+      else cardActions.delete(id);
     },
     togglePopover(id, renderFn) {
       if (activePopoverId === id && !popover.hidden) {

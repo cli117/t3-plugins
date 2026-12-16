@@ -65,11 +65,6 @@ export const settledCleanerPlugin = {
     let statusKind = '';
     let modalEl = null;
 
-    const btn = document.createElement('button');
-    btn.className = 'pill-btn';
-    btn.title = '打开 Settled 批量归档面板';
-    btn.textContent = '清理';
-
     function getRows() {
       const currentThreadId = store.getRoute().threadId;
       return store
@@ -333,11 +328,10 @@ export const settledCleanerPlugin = {
       });
     }
 
-    btn.addEventListener('click', open);
     const unsub = store.on('shell:change', () => {
       if (modalEl && !busy) renderModal(modalEl);
     });
-    ui.setDockSlot('settled-cleaner', btn);
+    ui.setCardAction('settled-cleaner', { label: '打开清理面板', onClick: open });
 
     return {
       onSettingsChange(next) {
@@ -347,7 +341,7 @@ export const settledCleanerPlugin = {
       unmount() {
         unsub();
         ui.closeModal('settled-cleaner');
-        ui.setDockSlot('settled-cleaner', null);
+        ui.setCardAction('settled-cleaner', null);
       },
     };
   },
