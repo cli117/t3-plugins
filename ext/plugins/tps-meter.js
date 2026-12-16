@@ -216,7 +216,8 @@ export const tpsMeterPlugin = {
         el.innerHTML = `<div class="empty">等待本会话产生输出…</div>`;
         return;
       }
-      const badgeClass = !current.estimated ? 'ok' : current.phase === 'streaming' ? 'accent' : 'warn';
+      const isCodexStepEst = current.estimated && current.codexStepCount > 0;
+      const badgeClass = !current.estimated ? 'ok' : current.phase === 'streaming' || isCodexStepEst ? 'accent' : 'warn';
       const badgeText =
         current.nativeStepCount > 0
           ? current.phase === 'done'
@@ -226,11 +227,13 @@ export const tpsMeterPlugin = {
             ? current.observedLive
               ? '精确校准'
               : '历史已校准'
-            : current.phase === 'streaming'
-              ? '流式平滑估算'
-              : current.hasFirstOutput
-                ? '思考中 · 等待子步'
-                : '等待输出';
+            : isCodexStepEst
+              ? `按步估算 · ${current.codexStepCount} 步`
+              : current.phase === 'streaming'
+                ? '流式平滑估算'
+                : current.hasFirstOutput
+                  ? '思考中 · 等待子步'
+                  : '等待输出';
       const header = document.createElement('div');
       header.className = 'between';
       const titleWrap = document.createElement('div');
@@ -261,8 +264,12 @@ export const tpsMeterPlugin = {
         ['含首字速度', fmtTps(current.overallTps, current.estimated)],
         ['首字耗时 (TTFT)', fmtSec(current.ttftSec)],
         [
-          current.nativeStepCount > 0 ? '原生流式 / 工具耗时' : '有效生成 / 工具耗时',
-          `${fmtSec(current.nativeStepCount > 0 ? current.streamingSec : current.activeGenSec)} / ${fmtSec(current.toolWaitSec)}`,
+          current.nativeStepCount > 0
+            ? '原生流式 / 工具耗时'
+            : isCodexStepEst
+              ? '已计步 / 工具耗时'
+              : '有效生成 / 工具耗时',
+          `${fmtSec(current.nativeStepCount > 0 || isCodexStepEst ? current.streamingSec : current.activeGenSec)} / ${fmtSec(current.toolWaitSec)}`,
         ],
         ...(current.nativeStepCount > 0
           ? [[
@@ -330,10 +337,14 @@ export const tpsMeterPlugin = {
         const foot = document.createElement('div');
         foot.className = 'field-hint';
         foot.style.marginTop = '5px';
-        foot.textContent =
-          current.nativeStepCount > 1 && current.cache
-            ? `本轮累计 ${fmtPct(current.cache.rate, 1)} · 会话累计 ${fmtInt(sessionCache.cached)} / ${fmtInt(sessionCache.total)}`
-            : `会话累计复用 ${fmtInt(sessionCache.cached)} / ${fmtInt(sessionCache.total)}`;
+        const showTurnTotal =
+          current.cache &&
+          (current.nativeStepCount > 1 ||
+            current.codexStepCount > 1 ||
+            (latest?.scope === 'step' && current.cache.total > latest.total));
+        foot.textContent = showTurnTotal
+          ? `本轮累计 ${fmtPct(current.cache.rate, 1)} · 会话累计 ${fmtInt(sessionCache.cached)} / ${fmtInt(sessionCache.total)}`
+          : `会话累计复用 ${fmtInt(sessionCache.cached)} / ${fmtInt(sessionCache.total)}`;
         cacheSec.appendChild(foot);
       }
       el.appendChild(cacheSec);

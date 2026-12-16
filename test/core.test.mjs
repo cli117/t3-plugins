@@ -697,6 +697,235 @@ test('tpsTracker computes per-step and weighted session cache hit rates across >
   assert.ok(Math.abs(cdx.current.latestCache.rate - 0.8) < 0.001);
 });
 
+test('tpsTracker accumulates live Codex tokenUsage steps with dedup, frozen denominator, and reload guard', () => {
+  const tracker = createTpsTracker();
+  const t0 = Date.parse('2026-12-16T12:00:00.000Z');
+  const iso = (s) => new Date(t0 + s * 1000).toISOString();
+
+  // Custom instance name (e.g. codex-custom) resolved via provider-thread driver === 'codex'.
+  tracker.onEvent('th-c', {
+    type: 'provider-thread.created',
+    occurredAt: iso(0),
+    providerInstanceId: 'codex-custom',
+    payload: { id: 'pth-1', driver: 'codex', providerInstanceId: 'codex-custom' },
+  });
+  tracker.onEvent('th-c', {
+    type: 'run.created',
+    occurredAt: iso(0),
+    providerInstanceId: 'codex-custom',
+    payload: { id: 'r-1', status: 'running', startedAt: iso(0) },
+  });
+
+  // Step 1 on first turn with cached=0 stays 'cold'; outputTokens includes reasoningOutputTokens.
+  tracker.onEvent('th-c', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(5),
+    payload: {
+      id: 'pt-1',
+      providerThreadId: 'pth-1',
+      status: 'running',
+      startedAt: iso(0),
+      tokenUsage: {
+        usedTokens: 25500,
+        inputTokens: 25000,
+        cachedInputTokens: 0,
+        outputTokens: 500,
+        reasoningOutputTokens: 400,
+        updatedAt: iso(5),
+      },
+    },
+  });
+  // Duplicate 5-tuple with newer updatedAt must be ignored and keep denominator frozen at t=5s.
+  tracker.onEvent('th-c', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(12),
+    payload: {
+      id: 'pt-1',
+      providerThreadId: 'pth-1',
+      status: 'running',
+      startedAt: iso(0),
+      tokenUsage: {
+        usedTokens: 25500,
+        inputTokens: 25000,
+        cachedInputTokens: 0,
+        outputTokens: 500,
+        reasoningOutputTokens: 400,
+        updatedAt: iso(12),
+      },
+    },
+  });
+  const s1 = tracker.getView('th-c', { nowMs: t0 + 20000 });
+  assert.equal(s1.current.estimated, true);
+  assert.equal(s1.current.nativeStepCount, 0);
+  assert.equal(s1.current.codexStepCount, 1);
+  assert.equal(s1.current.outputTokens, 500);
+  assert.equal(s1.current.reasoningTokens, 400);
+  assert.equal(s1.current.tps, 100); // 500 / 5s, not diluted by nowMs=20s or duplicate updatedAt=12s
+  assert.equal(s1.current.latestCache.level, 'cold');
+
+  // Late text chunk after step 1 (even before any tool starts) must not set TTFT.
+  tracker.onDelta('th-c', { target: 'message', id: 'm-1', offset: 0, chunk: 'ok', occurredAt: iso(6) });
+  assert.equal(tracker.getView('th-c', { nowMs: t0 + 6500 }).current.ttftSec, null);
+
+  // Tool runs 7s..17s (10s).
+  tracker.onEvent('th-c', {
+    type: 'turn-item.updated',
+    occurredAt: iso(7),
+    payload: { id: 'tool-1', type: 'command_execution', status: 'running', startedAt: iso(7) },
+  });
+  tracker.onEvent('th-c', {
+    type: 'turn-item.updated',
+    occurredAt: iso(17),
+    payload: { id: 'tool-1', type: 'command_execution', status: 'completed', startedAt: iso(7), completedAt: iso(17) },
+  });
+
+  // Step 2 on first turn with cached=0 must classify as 'low' (not 'cold'), and accumulate inclusive inputs.
+  tracker.onEvent('th-c', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(25),
+    driver: 'codex',
+    payload: {
+      id: 'pt-1',
+      providerThreadId: 'pth-1',
+      status: 'running',
+      startedAt: iso(0),
+      tokenUsage: {
+        usedTokens: 31500,
+        inputTokens: 30000,
+        cachedInputTokens: 0,
+        outputTokens: 1500,
+        reasoningOutputTokens: 1100,
+        updatedAt: iso(25),
+      },
+    },
+  });
+  const s2 = tracker.getView('th-c', { nowMs: t0 + 40000 });
+  assert.equal(s2.current.codexStepCount, 2);
+  assert.equal(s2.current.outputTokens, 2000);
+  assert.equal(s2.current.reasoningTokens, 1500);
+  assert.equal(s2.current.inputTokens, 55000); // inclusive (25000 + 30000), not double-counted
+  assert.equal(s2.current.cachedInputTokens, 0);
+  assert.ok(Math.abs(s2.current.tps - 2000 / 15) < 0.01); // 25s - 10s tool wait
+  assert.equal(s2.current.latestCache.level, 'low');
+  assert.equal(s2.sessionCache.total, 55000);
+  assert.equal(s2.sessionCache.turnCount, 1);
+
+  // Step 3 with cachedInputTokens > 0 must NOT be double-added into inputTokens.
+  tracker.onEvent('th-c', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(30),
+    driver: 'codex',
+    payload: {
+      id: 'pt-1',
+      providerThreadId: 'pth-1',
+      status: 'running',
+      startedAt: iso(0),
+      tokenUsage: {
+        usedTokens: 35500,
+        inputTokens: 35000,
+        cachedInputTokens: 28000,
+        outputTokens: 500,
+        reasoningOutputTokens: 300,
+        updatedAt: iso(30),
+      },
+    },
+  });
+  const s3 = tracker.getView('th-c', { nowMs: t0 + 40000 });
+  assert.equal(s3.current.codexStepCount, 3);
+  assert.equal(s3.current.inputTokens, 90000); // 25000 + 30000 + 35000 (inclusive)
+  assert.equal(s3.current.cachedInputTokens, 28000);
+  assert.ok(Math.abs(s3.current.latestCache.rate - 0.8) < 0.001);
+  assert.ok(Math.abs(s3.sessionCache.rate - 28000 / 90000) < 0.001);
+
+  // Reconnect snapshot repeating step 3 must not increment codexStepCount.
+  tracker.onSnapshot('th-c', {
+    providerThreads: [{ id: 'pth-1', driver: 'codex' }],
+    providerTurns: [{
+      id: 'pt-1',
+      providerThreadId: 'pth-1',
+      status: 'running',
+      startedAt: iso(0),
+      tokenUsage: {
+        usedTokens: 35500,
+        inputTokens: 35000,
+        cachedInputTokens: 28000,
+        outputTokens: 500,
+        reasoningOutputTokens: 300,
+        updatedAt: iso(31),
+      },
+    }],
+  }, t0 + 31000);
+  assert.equal(tracker.getView('th-c', { nowMs: t0 + 40000 }).current.codexStepCount, 3);
+
+  // Turn completion replaces mid-turn estimate with exact turnTokenUsage (no double counting).
+  tracker.onEvent('th-c', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(30),
+    driver: 'codex',
+    payload: {
+      id: 'pt-1',
+      providerThreadId: 'pth-1',
+      status: 'completed',
+      startedAt: iso(0),
+      completedAt: iso(30),
+      tokenUsage: {
+        usedTokens: 31500,
+        inputTokens: 30000,
+        cachedInputTokens: 24000,
+        outputTokens: 1500,
+        reasoningOutputTokens: 1100,
+        updatedAt: iso(30),
+      },
+      turnTokenUsage: {
+        usageStatus: 'complete',
+        inputTokens: 60000,
+        cachedInputTokens: 24000,
+        outputTokens: 2400,
+        reasoningTokens: 1600,
+      },
+    },
+  });
+  const done = tracker.getView('th-c', { nowMs: t0 + 31000 });
+  assert.equal(done.current.estimated, false);
+  assert.equal(done.current.outputTokens, 2400);
+  assert.equal(done.current.tps, 120); // 2400 / (30 - 10)
+  assert.equal(done.current.latestCache.scope, 'step');
+  assert.ok(Math.abs(done.current.latestCache.rate - 0.8) < 0.001);
+  assert.ok(Math.abs(done.current.cache.rate - 0.4) < 0.001);
+  assert.equal(done.sessionCache.total, 60000);
+  assert.equal(done.sessionCache.turnCount, 1);
+
+  // Mid-turn reload on a fresh tracker must not accumulate or dilute TPS, while keeping latestCache live.
+  const reloaded = createTpsTracker();
+  reloaded.onSnapshot('th-c2', {
+    providerThreads: [{ id: 'pth-2', driver: 'codex' }],
+    providerTurns: [{
+      id: 'pt-9',
+      providerThreadId: 'pth-2',
+      status: 'running',
+      startedAt: iso(0),
+      tokenUsage: { usedTokens: 40000, inputTokens: 39000, cachedInputTokens: 30000, outputTokens: 1000, reasoningOutputTokens: 500, updatedAt: iso(50) },
+    }],
+  }, t0 + 60000);
+  reloaded.onEvent('th-c2', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(70),
+    driver: 'codex',
+    payload: {
+      id: 'pt-9',
+      providerThreadId: 'pth-2',
+      status: 'running',
+      startedAt: iso(0),
+      tokenUsage: { usedTokens: 45000, inputTokens: 44000, cachedInputTokens: 40000, outputTokens: 1000, reasoningOutputTokens: 200, updatedAt: iso(70) },
+    },
+  });
+  const rv = reloaded.getView('th-c2', { nowMs: t0 + 75000 });
+  assert.equal(rv.current.codexStepCount, 0);
+  assert.equal(rv.current.tps, null);
+  assert.equal(rv.current.latestCache.total, 44000);
+  assert.ok(Math.abs(rv.current.latestCache.rate - 40000 / 44000) < 0.001);
+});
+
 test('helper parses gen_metadata protobuf and serves authenticated read-only steps', async () => {
   const varint = (n) => {
     const out = [];
