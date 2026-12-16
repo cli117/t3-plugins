@@ -1,0 +1,750 @@
+const STYLES = `
+:host {
+  all: initial;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  font-size: 12px;
+  line-height: 1.4;
+  color-scheme: dark light;
+  --bg: rgba(24, 24, 27, 0.86);
+  --bg-solid: #18181b;
+  --bg-soft: rgba(255, 255, 255, 0.06);
+  --bg-hover: rgba(255, 255, 255, 0.11);
+  --border: rgba(255, 255, 255, 0.12);
+  --text: #f4f4f5;
+  --muted: #a1a1aa;
+  --accent: #38bdf8;
+  --accent-bg: rgba(56, 189, 248, 0.16);
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.38);
+}
+:host([data-theme="light"]) {
+  --bg: rgba(255, 255, 255, 0.88);
+  --bg-solid: #ffffff;
+  --bg-soft: rgba(0, 0, 0, 0.045);
+  --bg-hover: rgba(0, 0, 0, 0.08);
+  --border: rgba(0, 0, 0, 0.12);
+  --text: #18181b;
+  --muted: #71717a;
+  --accent: #0284c7;
+  --accent-bg: rgba(2, 132, 199, 0.12);
+  --ok: #059669;
+  --warn: #d97706;
+  --danger: #dc2626;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
+}
+* { box-sizing: border-box; }
+.dock {
+  position: fixed;
+  z-index: 2147483000;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: var(--text);
+  user-select: none;
+  -webkit-app-region: no-drag;
+}
+.dock-handle {
+  width: 10px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  color: var(--muted);
+  opacity: 0.65;
+  font-size: 10px;
+}
+.dock-handle:active { cursor: grabbing; }
+.dock-slots { display: inline-flex; align-items: center; gap: 2px; }
+.pill-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.pill-btn:hover { background: var(--bg-hover); }
+.pill-btn.icon-only { padding: 0; width: 22px; justify-content: center; color: var(--muted); }
+.pill-btn.icon-only:hover { color: var(--text); }
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.dot.streaming { background: var(--ok); animation: pulse 1.2s ease-in-out infinite; }
+.dot.waiting { background: var(--accent); }
+.dot.tool { background: var(--warn); }
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+.muted { color: var(--muted); }
+.popover {
+  position: fixed;
+  z-index: 2147483001;
+  min-width: 280px;
+  max-width: 360px;
+  background: var(--bg-solid);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  color: var(--text);
+  padding: 12px;
+  -webkit-app-region: no-drag;
+}
+.popover[hidden] { display: none; }
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483002;
+  background: rgba(0, 0, 0, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  -webkit-app-region: no-drag;
+}
+.backdrop[hidden] { display: none; }
+.modal {
+  width: 100%;
+  max-width: 620px;
+  max-height: 82vh;
+  background: var(--bg-solid);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.modal-title { font-size: 14px; font-weight: 600; margin: 0; }
+.modal-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.modal-foot {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--bg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.card-name { font-size: 13px; font-weight: 600; }
+.card-desc { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.field label { font-size: 12px; color: var(--text); flex: 1; }
+.field input[type="number"],
+.field input[type="text"],
+.field select {
+  background: var(--bg-solid);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 11.5px;
+  min-width: 140px;
+  max-width: 240px;
+}
+.switch {
+  position: relative;
+  width: 34px;
+  height: 19px;
+  flex: none;
+}
+.switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+.slider {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--border);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.slider::before {
+  content: "";
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  left: 3px;
+  top: 3px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+.switch input:checked + .slider { background: var(--accent); }
+.switch input:checked + .slider::before { transform: translateX(15px); }
+.btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.btn:hover:not(:disabled) { background: var(--bg-hover); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn.primary { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
+.btn.danger { background: rgba(248, 113, 113, 0.14); border-color: var(--danger); color: var(--danger); }
+.row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  background: var(--bg-hover);
+  color: var(--muted);
+}
+.badge.ok { background: rgba(52, 211, 153, 0.15); color: var(--ok); }
+.badge.warn { background: rgba(251, 191, 36, 0.15); color: var(--warn); }
+.badge.accent { background: var(--accent-bg); color: var(--accent); }
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  margin-top: 8px;
+}
+.kv { display: flex; flex-direction: column; gap: 1px; }
+.kv-k { font-size: 10.5px; color: var(--muted); }
+.kv-v { font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.hist-list {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.hist-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.tabs { display: flex; gap: 4px; }
+.tab {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.tab.active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
+.thread-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.thread-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-soft);
+}
+.thread-item.protected { opacity: 0.55; }
+.thread-meta { flex: 1; min-width: 0; }
+.thread-title {
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.thread-title:hover { color: var(--accent); }
+.thread-sub { font-size: 10.5px; color: var(--muted); margin-top: 2px; display: flex; gap: 6px; flex-wrap: wrap; }
+.empty { text-align: center; padding: 24px 12px; color: var(--muted); font-size: 12px; }
+.status-msg { font-size: 11.5px; color: var(--muted); }
+.status-msg.err { color: var(--danger); }
+.status-msg.ok { color: var(--ok); }
+`;
+
+function detectTheme() {
+  const root = document.documentElement;
+  if (root.classList.contains('light') || root.dataset.theme === 'light') return 'light';
+  if (root.classList.contains('dark') || root.dataset.theme === 'dark') return 'dark';
+  return window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+}
+
+export function createUiHost({ config, store, plugins }) {
+  const existing = document.getElementById('t3-plugins-root');
+  if (existing) existing.remove();
+
+  const host = document.createElement('div');
+  host.id = 't3-plugins-root';
+  host.setAttribute('data-theme', detectTheme());
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  const style = document.createElement('style');
+  style.textContent = STYLES;
+  shadow.appendChild(style);
+
+  const dock = document.createElement('div');
+  dock.className = 'dock';
+  dock.innerHTML = `<span class="dock-handle" title="拖动位置">⋮</span><div class="dock-slots"></div><button class="pill-btn icon-only" data-role="settings" title="T3 插件集设置 (Alt+Shift+P)" aria-label="插件设置">⚙</button>`;
+  shadow.appendChild(dock);
+
+  const slotsEl = dock.querySelector('.dock-slots');
+  const handleEl = dock.querySelector('.dock-handle');
+  const settingsBtn = dock.querySelector('[data-role="settings"]');
+
+  const popover = document.createElement('div');
+  popover.className = 'popover';
+  popover.hidden = true;
+  shadow.appendChild(popover);
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'backdrop';
+  backdrop.hidden = true;
+  shadow.appendChild(backdrop);
+
+  const slotNodes = new Map();
+  let activePopoverId = null;
+  let activeModalId = null;
+  let modalOnClose = null;
+
+  function applyDockPosition() {
+    const ui = config.getUi();
+    if (typeof ui.x === 'number' && typeof ui.y === 'number') {
+      const maxX = Math.max(8, window.innerWidth - 80);
+      const maxY = Math.max(8, window.innerHeight - 36);
+      dock.style.left = `${Math.min(Math.max(8, ui.x), maxX)}px`;
+      dock.style.top = `${Math.min(Math.max(8, ui.y), maxY)}px`;
+      dock.style.right = 'auto';
+      dock.style.bottom = 'auto';
+    } else {
+      dock.style.top = '8px';
+      dock.style.right = '180px';
+      dock.style.left = 'auto';
+      dock.style.bottom = 'auto';
+    }
+  }
+
+  function installDrag() {
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+
+    handleEl.addEventListener('pointerdown', (ev) => {
+      dragging = true;
+      const rect = dock.getBoundingClientRect();
+      startX = ev.clientX;
+      startY = ev.clientY;
+      origLeft = rect.left;
+      origTop = rect.top;
+      handleEl.setPointerCapture(ev.pointerId);
+      ev.preventDefault();
+    });
+
+    handleEl.addEventListener('pointermove', (ev) => {
+      if (!dragging) return;
+      const maxX = Math.max(8, window.innerWidth - dock.offsetWidth - 8);
+      const maxY = Math.max(8, window.innerHeight - dock.offsetHeight - 8);
+      const nextX = Math.min(Math.max(8, origLeft + (ev.clientX - startX)), maxX);
+      const nextY = Math.min(Math.max(8, origTop + (ev.clientY - startY)), maxY);
+      dock.style.left = `${nextX}px`;
+      dock.style.top = `${nextY}px`;
+      dock.style.right = 'auto';
+      dock.style.bottom = 'auto';
+      if (!popover.hidden) positionPopover();
+    });
+
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      const rect = dock.getBoundingClientRect();
+      config.updateUi({ x: Math.round(rect.left), y: Math.round(rect.top) });
+    };
+    handleEl.addEventListener('pointerup', endDrag);
+    handleEl.addEventListener('pointercancel', endDrag);
+  }
+
+  function positionPopover() {
+    const rect = dock.getBoundingClientRect();
+    const popW = Math.min(360, window.innerWidth - 16);
+    const left = Math.min(Math.max(8, rect.right - popW), window.innerWidth - popW - 8);
+    const belowTop = rect.bottom + 8;
+    const placeAbove = belowTop + 260 > window.innerHeight && rect.top > 260;
+    popover.style.left = `${left}px`;
+    if (placeAbove) {
+      popover.style.top = 'auto';
+      popover.style.bottom = `${window.innerHeight - rect.top + 8}px`;
+    } else {
+      popover.style.top = `${belowTop}px`;
+      popover.style.bottom = 'auto';
+    }
+  }
+
+  function closePopover() {
+    activePopoverId = null;
+    popover.hidden = true;
+    popover.innerHTML = '';
+  }
+
+  function closeModal() {
+    const cb = modalOnClose;
+    activeModalId = null;
+    modalOnClose = null;
+    backdrop.hidden = true;
+    backdrop.innerHTML = '';
+    if (cb) cb();
+  }
+
+  backdrop.addEventListener('click', (ev) => {
+    if (ev.target === backdrop) closeModal();
+  });
+
+  document.addEventListener('pointerdown', (ev) => {
+    if (popover.hidden) return;
+    if (ev.composedPath().includes(host)) return;
+    closePopover();
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      if (!backdrop.hidden) closeModal();
+      else if (!popover.hidden) closePopover();
+    } else if (ev.altKey && ev.shiftKey && (ev.key === 'P' || ev.key === 'p')) {
+      ev.preventDefault();
+      if (activeModalId === 'settings') closeModal();
+      else openSettingsModal();
+    }
+  });
+
+  function renderSettingsModal(container) {
+    const meta = window.__T3_EXT_META__ || {};
+    container.innerHTML = '';
+    const modal = document.createElement('div');
+    modal.className = 'modal';
+
+    const head = document.createElement('div');
+    head.className = 'modal-head';
+    head.innerHTML = `<h3 class="modal-title">T3 插件集</h3><button class="btn" data-close>关闭</button>`;
+    head.querySelector('[data-close]').addEventListener('click', closeModal);
+    modal.appendChild(head);
+
+    const body = document.createElement('div');
+    body.className = 'modal-body';
+
+    for (const def of plugins) {
+      const enabled = config.isEnabled(def.id);
+      const settings = config.getSettings(def.id);
+      const card = document.createElement('div');
+      card.className = 'card';
+
+      const cardHead = document.createElement('div');
+      cardHead.className = 'card-head';
+      cardHead.innerHTML = `
+        <div>
+          <div class="card-name"></div>
+          <div class="card-desc"></div>
+        </div>
+        <label class="switch" aria-label="启用">
+          <input type="checkbox" />
+          <span class="slider"></span>
+        </label>
+      `;
+      cardHead.querySelector('.card-name').textContent = def.name;
+      cardHead.querySelector('.card-desc').textContent = def.description;
+      const toggle = cardHead.querySelector('input[type="checkbox"]');
+      toggle.checked = enabled;
+      toggle.addEventListener('change', () => {
+        config.setEnabled(def.id, toggle.checked);
+        renderSettingsModal(container);
+      });
+      card.appendChild(cardHead);
+
+      if (enabled && Array.isArray(def.settingsSchema) && def.settingsSchema.length > 0) {
+        const fields = document.createElement('div');
+        fields.className = 'fields';
+        for (const field of def.settingsSchema) {
+          const row = document.createElement('div');
+          row.className = 'field';
+          const label = document.createElement('label');
+          label.textContent = field.label;
+          row.appendChild(label);
+
+          if (field.type === 'boolean') {
+            const sw = document.createElement('label');
+            sw.className = 'switch';
+            sw.innerHTML = `<input type="checkbox" /><span class="slider"></span>`;
+            const inp = sw.querySelector('input');
+            inp.checked = Boolean(settings[field.key]);
+            inp.addEventListener('change', () => config.updateSetting(def.id, field.key, inp.checked));
+            row.appendChild(sw);
+          } else if (field.type === 'select') {
+            const sel = document.createElement('select');
+            for (const opt of field.options || []) {
+              const o = document.createElement('option');
+              o.value = opt.value;
+              o.textContent = opt.label;
+              sel.appendChild(o);
+            }
+            sel.value = String(settings[field.key] ?? field.default ?? '');
+            sel.addEventListener('change', () => config.updateSetting(def.id, field.key, sel.value));
+            row.appendChild(sel);
+          } else if (field.type === 'number') {
+            const inp = document.createElement('input');
+            inp.type = 'number';
+            if (field.min !== undefined) inp.min = String(field.min);
+            if (field.max !== undefined) inp.max = String(field.max);
+            if (field.step !== undefined) inp.step = String(field.step);
+            inp.value = String(settings[field.key] ?? field.default ?? 0);
+            inp.addEventListener('change', () => {
+              const num = Number(inp.value);
+              if (Number.isFinite(num)) config.updateSetting(def.id, field.key, num);
+            });
+            row.appendChild(inp);
+          } else {
+            const inp = document.createElement('input');
+            inp.type = 'text';
+            inp.value = String(settings[field.key] ?? field.default ?? '');
+            if (field.placeholder) inp.placeholder = field.placeholder;
+            inp.addEventListener('change', () => config.updateSetting(def.id, field.key, inp.value));
+            row.appendChild(inp);
+          }
+          fields.appendChild(row);
+        }
+        const actions = document.createElement('div');
+        actions.className = 'row';
+        const resetBtn = document.createElement('button');
+        resetBtn.className = 'btn';
+        resetBtn.textContent = '恢复默认';
+        resetBtn.addEventListener('click', () => {
+          config.resetPlugin(def.id);
+          renderSettingsModal(container);
+        });
+        actions.appendChild(resetBtn);
+        fields.appendChild(actions);
+        card.appendChild(fields);
+      }
+
+      body.appendChild(card);
+    }
+
+    const msgEl = document.createElement('div');
+    msgEl.className = 'status-msg';
+    body.appendChild(msgEl);
+    modal.appendChild(body);
+
+    const foot = document.createElement('div');
+    foot.className = 'modal-foot';
+    const info = document.createElement('span');
+    info.textContent = `T3 ${meta.t3Version || '?'} · ext ${meta.extHash || '?'} · RPC 连接 ${store.getRpcSocketCount()}`;
+    const footBtns = document.createElement('div');
+    footBtns.className = 'row';
+
+    const resetPosBtn = document.createElement('button');
+    resetPosBtn.className = 'btn';
+    resetPosBtn.textContent = '重置浮条位置';
+    resetPosBtn.addEventListener('click', () => {
+      config.updateUi({ x: null, y: null });
+      applyDockPosition();
+    });
+
+    const exportBtn = document.createElement('button');
+    exportBtn.className = 'btn';
+    exportBtn.textContent = '导出配置';
+    exportBtn.addEventListener('click', () => {
+      const blob = new Blob([config.exportJson()], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 't3-plugins-config.json';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+
+    const importBtn = document.createElement('button');
+    importBtn.className = 'btn';
+    importBtn.textContent = '导入配置';
+    importBtn.addEventListener('click', () => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = 'application/json';
+      input.addEventListener('change', async () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        try {
+          config.importJson(await file.text());
+          renderSettingsModal(container);
+          msgEl.textContent = '配置已导入';
+          msgEl.className = 'status-msg ok';
+        } catch (err) {
+          msgEl.textContent = `导入失败: ${err.message}`;
+          msgEl.className = 'status-msg err';
+        }
+      });
+      input.click();
+    });
+
+    footBtns.append(resetPosBtn, exportBtn, importBtn);
+    foot.append(info, footBtns);
+    modal.appendChild(foot);
+    container.appendChild(modal);
+  }
+
+  function openSettingsModal() {
+    closePopover();
+    closeModal();
+    activeModalId = 'settings';
+    backdrop.hidden = false;
+    renderSettingsModal(backdrop);
+  }
+
+  settingsBtn.addEventListener('click', openSettingsModal);
+
+  const themeObserver = new MutationObserver(() => {
+    host.setAttribute('data-theme', detectTheme());
+  });
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['class', 'data-theme'],
+  });
+  window.addEventListener('resize', () => {
+    applyDockPosition();
+    if (!popover.hidden) positionPopover();
+  });
+
+  function mount() {
+    const attach = () => {
+      if (!document.body) return;
+      document.body.appendChild(host);
+      applyDockPosition();
+    };
+    if (document.body) attach();
+    else window.addEventListener('DOMContentLoaded', attach, { once: true });
+    installDrag();
+  }
+
+  return {
+    mount,
+    setDockSlot(id, node) {
+      const prev = slotNodes.get(id);
+      if (prev && prev.parentNode) prev.remove();
+      slotNodes.delete(id);
+      if (node) {
+        slotNodes.set(id, node);
+        slotsEl.appendChild(node);
+      }
+    },
+    togglePopover(id, renderFn) {
+      if (activePopoverId === id && !popover.hidden) {
+        closePopover();
+        return false;
+      }
+      closeModal();
+      activePopoverId = id;
+      popover.innerHTML = '';
+      renderFn(popover);
+      popover.hidden = false;
+      positionPopover();
+      return true;
+    },
+    isPopoverOpen: (id) => activePopoverId === id && !popover.hidden,
+    updatePopover(id, renderFn) {
+      if (activePopoverId !== id || popover.hidden) return;
+      popover.innerHTML = '';
+      renderFn(popover);
+      positionPopover();
+    },
+    closePopover(id) {
+      if (!id || activePopoverId === id) closePopover();
+    },
+    openModal(id, renderFn, onClose) {
+      closePopover();
+      closeModal();
+      activeModalId = id;
+      modalOnClose = onClose || null;
+      backdrop.hidden = false;
+      renderFn(backdrop);
+    },
+    closeModal(id) {
+      if (!id || activeModalId === id) closeModal();
+    },
+    openSettings: openSettingsModal,
+  };
+}
