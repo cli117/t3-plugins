@@ -89,6 +89,13 @@ const STYLES = `
 .pill-btn.update-pill:hover:not(:disabled) { filter: brightness(1.06); }
 .pill-btn.icon-only { padding: 0; width: 22px; justify-content: center; color: var(--muted); }
 .pill-btn.icon-only:hover { color: var(--text); }
+.pill-slot { display: inline-grid; align-items: center; justify-items: end; }
+.pill-slot > * { grid-area: 1 / 1; }
+.pill-sizer { visibility: hidden; pointer-events: none; user-select: none; }
+.pill-center { justify-self: center; }
+.pill-group { display: inline-flex; align-items: center; gap: 4px; }
+.pill-group[hidden] { display: none; }
+.pill-sep { color: var(--muted); }
 .dot {
   width: 6px;
   height: 6px;
@@ -499,13 +506,18 @@ export function createUiHost({ config, store, plugins }) {
 
   function applyDockPosition() {
     const ui = config.getUi();
-    if (typeof ui.x === 'number' && typeof ui.y === 'number') {
-      const maxX = Math.max(8, window.innerWidth - 80);
+    if (typeof ui.y === 'number' && (typeof ui.right === 'number' || typeof ui.x === 'number')) {
+      const maxX = Math.max(8, window.innerWidth - Math.max(dock.offsetWidth, 80) - 8);
       const maxY = Math.max(8, window.innerHeight - 36);
-      dock.style.left = `${Math.min(Math.max(8, ui.x), maxX)}px`;
       dock.style.top = `${Math.min(Math.max(8, ui.y), maxY)}px`;
-      dock.style.right = 'auto';
       dock.style.bottom = 'auto';
+      if (typeof ui.right === 'number') {
+        dock.style.right = `${Math.min(Math.max(8, ui.right), maxX)}px`;
+        dock.style.left = 'auto';
+      } else {
+        dock.style.left = `${Math.min(Math.max(8, ui.x), maxX)}px`;
+        dock.style.right = 'auto';
+      }
     } else {
       dock.style.top = '8px';
       dock.style.right = '180px';
@@ -549,7 +561,13 @@ export function createUiHost({ config, store, plugins }) {
       if (!dragging) return;
       dragging = false;
       const rect = dock.getBoundingClientRect();
-      config.updateUi({ x: Math.round(rect.left), y: Math.round(rect.top) });
+      const y = Math.round(rect.top);
+      if (rect.left + rect.width / 2 > window.innerWidth / 2) {
+        config.updateUi({ x: null, right: Math.round(Math.max(8, window.innerWidth - rect.right)), y });
+      } else {
+        config.updateUi({ x: Math.round(rect.left), right: null, y });
+      }
+      applyDockPosition();
     };
     handleEl.addEventListener('pointerup', endDrag);
     handleEl.addEventListener('pointercancel', endDrag);
@@ -1140,7 +1158,7 @@ export function createUiHost({ config, store, plugins }) {
       resetPosBtn.className = 'btn';
       resetPosBtn.textContent = '重置浮条位置';
       resetPosBtn.addEventListener('click', () => {
-        config.updateUi({ x: null, y: null });
+        config.updateUi({ x: null, right: null, y: null });
         applyDockPosition();
         msgEl.textContent = '浮条位置已重置';
         msgEl.className = 'status-msg ok';

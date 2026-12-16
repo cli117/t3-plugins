@@ -110,14 +110,47 @@ export const tpsMeterPlugin = {
       }
     }
 
+    function makeSlot(sizerText, initialText) {
+      const wrap = document.createElement('span');
+      wrap.className = 'pill-slot';
+      const sizer = document.createElement('span');
+      sizer.className = 'pill-sizer';
+      sizer.setAttribute('aria-hidden', 'true');
+      sizer.textContent = sizerText;
+      const val = document.createElement('span');
+      val.textContent = initialText;
+      wrap.append(sizer, val);
+      return { wrap, val };
+    }
+
+    function makeGroup(...children) {
+      const group = document.createElement('span');
+      group.className = 'pill-group';
+      const sep = document.createElement('span');
+      sep.className = 'pill-sep';
+      sep.textContent = '·';
+      group.append(sep, ...children);
+      return group;
+    }
+
+    function setSlot(el, text, center = false) {
+      el.textContent = text;
+      el.classList.toggle('pill-center', center);
+    }
+
     const btn = document.createElement('button');
     btn.className = 'pill-btn';
     btn.title = '点击查看当前会话 TPS 详情';
     const dot = document.createElement('span');
     dot.className = 'dot';
-    const label = document.createElement('span');
-    label.textContent = '-- tok/s';
-    btn.append(dot, label);
+    const mainSlot = makeSlot('~999 tok/s', '-- tok/s');
+    const ttftPrefix = document.createElement('span');
+    ttftPrefix.textContent = 'TTFT';
+    const ttftSlot = makeSlot('99.9s', '--');
+    const ttftGroup = makeGroup(ttftPrefix, ttftSlot.wrap);
+    const ctxSlot = makeSlot('100%', '--%');
+    const ctxGroup = makeGroup(ctxSlot.wrap);
+    btn.append(dot, mainSlot.wrap, ttftGroup, ctxGroup);
 
     function currentThreadId() {
       const route = store.getRoute();
@@ -237,12 +270,28 @@ export const tpsMeterPlugin = {
 
     let dirty = false;
 
+    function setSecondary(ttftSec, contextPct) {
+      ttftGroup.hidden = !settings.showTtft;
+      if (settings.showTtft) {
+        const hasTtft = ttftSec !== null;
+        ttftGroup.classList.toggle('muted', !hasTtft);
+        setSlot(ttftSlot.val, hasTtft ? fmtSec(ttftSec) : '--', !hasTtft);
+      }
+      ctxGroup.hidden = !settings.showContext;
+      if (settings.showContext) {
+        const hasCtx = contextPct !== null;
+        ctxGroup.classList.toggle('muted', !hasCtx);
+        setSlot(ctxSlot.val, hasCtx ? `${contextPct.toFixed(0)}%` : '--%', !hasCtx);
+      }
+    }
+
     function render() {
       dirty = false;
       const threadId = currentThreadId();
       if (!threadId) {
         dot.className = 'dot';
-        label.textContent = '-- tok/s';
+        setSlot(mainSlot.val, '-- tok/s');
+        setSecondary(null, null);
         stopTick();
         if (ui.isPopoverOpen('tps-meter')) ui.updatePopover('tps-meter', renderPopover);
         return;
@@ -253,33 +302,29 @@ export const tpsMeterPlugin = {
       });
       if (!current) {
         dot.className = 'dot';
-        label.textContent = '-- tok/s';
+        setSlot(mainSlot.val, '-- tok/s');
+        setSecondary(null, null);
         stopTick();
       } else {
         dot.className = `dot ${current.phase === 'done' ? '' : current.phase}`;
-        const parts = [];
         if (current.tps !== null) {
-          parts.push(fmtTps(current.tps, current.estimated, 0));
+          setSlot(mainSlot.val, fmtTps(current.tps, current.estimated, 0));
         } else if (current.phase !== 'done') {
-          parts.push(
+          setSlot(
+            mainSlot.val,
             current.phase === 'tool'
               ? '工具中'
               : current.hasFirstOutput
                 ? '思考中'
                 : '等待中',
+            true,
           );
         } else if (display?.tps != null) {
-          parts.push(fmtTps(display.tps, display.estimated, 0));
+          setSlot(mainSlot.val, fmtTps(display.tps, display.estimated, 0));
         } else {
-          parts.push('-- tok/s');
+          setSlot(mainSlot.val, '-- tok/s');
         }
-        if (settings.showTtft && current.ttftSec !== null) {
-          parts.push(`TTFT ${fmtSec(current.ttftSec)}`);
-        }
-        if (settings.showContext && current.contextPct !== null) {
-          parts.push(`${current.contextPct.toFixed(0)}%`);
-        }
-        label.textContent = parts.join(' · ');
+        setSecondary(current.ttftSec, current.contextPct);
         if (current.phase === 'streaming' || current.phase === 'waiting' || current.phase === 'tool') {
           startTick();
         } else {
