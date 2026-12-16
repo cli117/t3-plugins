@@ -362,7 +362,8 @@ export function createUiHost({ config, store, plugins }) {
 
   const dock = document.createElement('div');
   dock.className = 'dock';
-  dock.innerHTML = `<span class="dock-handle" title="拖动位置">⋮</span><div class="dock-slots"></div><button class="pill-btn icon-only" data-role="settings" title="T3 插件集设置 (Alt+Shift+P)" aria-label="插件设置">⚙</button>`;
+  const settingsIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>`;
+  dock.innerHTML = `<span class="dock-handle" title="拖动位置">⋮</span><div class="dock-slots"></div><button class="pill-btn icon-only" data-role="settings" title="T3 插件集设置 (Alt+Shift+P)" aria-label="插件设置">${settingsIcon}</button>`;
   shadow.appendChild(dock);
 
   const slotsEl = dock.querySelector('.dock-slots');
