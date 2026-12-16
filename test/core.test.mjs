@@ -673,6 +673,13 @@ test('helper parses gen_metadata protobuf and serves authenticated read-only ste
   try {
     assert.equal((await fetch(`${base}/v1/health`)).status, 401);
     assert.equal((await fetch(`${base}/v1/health`, { headers: { origin: 'https://evil.example', 'x-t3-plugins-token': 'test-token-123' } })).status, 403);
+    assert.equal((await fetch(`${base}/v1/health`, { headers: { origin: 'null', 'x-t3-plugins-token': 'test-token-123' } })).status, 403);
+    // Stripped Origin (production T3 Desktop) must still receive CORS headers.
+    const stripped = await fetch(`${base}/v1/antigravity/steps`, { method: 'OPTIONS' });
+    assert.equal(stripped.status, 204);
+    assert.equal(stripped.headers.get('access-control-allow-origin'), '*');
+    assert.equal(stripped.headers.get('access-control-allow-headers'), 'X-T3-Plugins-Token');
+    assert.equal(stripped.headers.get('access-control-allow-private-network'), 'true');
     assert.equal((await fetch(`${base}/v1/antigravity/steps?id=../etc`, { headers: { 'x-t3-plugins-token': 'test-token-123' } })).status, 400);
     const miss = await (await fetch(`${base}/v1/antigravity/steps?id=00000000-0000-0000-0000-000000000000`, { headers: { 'x-t3-plugins-token': 'test-token-123' } })).json();
     assert.equal(miss.found, false);

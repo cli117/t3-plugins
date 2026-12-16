@@ -204,6 +204,9 @@ function findConversationDb(providersRoot, convId) {
 export function createHelperServer({ t3Home = path.join(os.homedir(), '.t3'), token, version = 1 } = {}) {
   const providersRoot = path.join(t3Home, 'userdata', 'providers', 'antigravity');
   const cache = new Map(); // convId -> { dbPath, maxIdx, minIdx, scannedFloorMs, reachedStart, byIdx: Map }
+  let requests = 0;
+  let hits = 0;
+  let lastRequestAt = null;
 
   function getCachedSteps(convId, sinceMs) {
     let entry = cache.get(convId);
@@ -327,15 +330,17 @@ export function createHelperServer({ t3Home = path.join(os.homedir(), '.t3'), to
       res.end('{"error":"forbidden_origin"}');
       return;
     }
+    // Production T3 Desktop strips Origin (`t3code://app`) via webRequest.onBeforeSendHeaders
+    // even for loopback URLs, while Chromium still enforces CORS on the response; disallow any
+    // present non-matching Origin above, and always emit CORS headers when Origin is absent.
     const cors = {
       'vary': 'Origin',
       'cache-control': 'no-store',
-      ...(origin ? {
-        'access-control-allow-origin': origin,
-        'access-control-allow-methods': 'GET, OPTIONS',
-        'access-control-allow-headers': 'X-T3-Plugins-Token',
-        'access-control-allow-private-network': 'true',
-      } : {}),
+      'access-control-allow-origin': origin || '*',
+      'access-control-allow-methods': 'GET, OPTIONS',
+      'access-control-allow-headers': 'X-T3-Plugins-Token',
+      'access-control-allow-private-network': 'true',
+      'access-control-max-age': '600',
     };
     if (req.method === 'OPTIONS') {
       res.writeHead(204, cors);
@@ -355,10 +360,12 @@ export function createHelperServer({ t3Home = path.join(os.homedir(), '.t3'), to
     const url = new URL(req.url || '/', 'http://127.0.0.1');
     if (url.pathname === '/v1/health') {
       res.writeHead(200, { ...cors, 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, version }));
+      res.end(JSON.stringify({ ok: true, version, requests, hits, lastRequestAt }));
       return;
     }
     if (url.pathname === '/v1/antigravity/steps') {
+      requests += 1;
+      lastRequestAt = new Date().toISOString();
       const id = url.searchParams.get('id') || '';
       if (!UUID_RE.test(id)) {
         res.writeHead(400, { ...cors, 'content-type': 'application/json' });
@@ -369,6 +376,7 @@ export function createHelperServer({ t3Home = path.join(os.homedir(), '.t3'), to
       const sinceMs = sinceRaw !== null && sinceRaw !== '' ? Number(sinceRaw) : NaN;
       try {
         const result = getCachedSteps(id, sinceMs);
+        if (result.found) hits += 1;
         res.writeHead(200, { ...cors, 'content-type': 'application/json' });
         res.end(JSON.stringify(result));
       } catch (err) {
