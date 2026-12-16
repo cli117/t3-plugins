@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +10,13 @@ import { decodeShellEnvelope, decodeThreadEnvelope } from '../ext/core/compact.j
 import { createStore, getRoutePath, parseRoute } from '../ext/core/store.js';
 import { classifySettledThread } from '../ext/plugins/settled-core.js';
 import { createTpsTracker, estimateTokens } from '../ext/plugins/tps-core.js';
-import { createHelperServer, isAllowedOrigin, parseGenMetadata, parseStepTimestamps } from '../helper.mjs';
+import {
+  classifyUpdateComparison,
+  createHelperServer,
+  isAllowedOrigin,
+  parseGenMetadata,
+  parseStepTimestamps,
+} from '../helper.mjs';
 import { injectIntoIndexHtml } from '../sync.mjs';
 
 test('injectIntoIndexHtml inserts before first module script and stays idempotent', () => {
@@ -678,7 +685,8 @@ test('helper parses gen_metadata protobuf and serves authenticated read-only ste
     const stripped = await fetch(`${base}/v1/antigravity/steps`, { method: 'OPTIONS' });
     assert.equal(stripped.status, 204);
     assert.equal(stripped.headers.get('access-control-allow-origin'), '*');
-    assert.equal(stripped.headers.get('access-control-allow-headers'), 'X-T3-Plugins-Token');
+    assert.equal(stripped.headers.get('access-control-allow-headers'), 'X-T3-Plugins-Token, Content-Type');
+    assert.equal(stripped.headers.get('access-control-allow-methods'), 'GET, POST, OPTIONS');
     assert.equal(stripped.headers.get('access-control-allow-private-network'), 'true');
     assert.equal((await fetch(`${base}/v1/antigravity/steps?id=../etc`, { headers: { 'x-t3-plugins-token': 'test-token-123' } })).status, 400);
     const miss = await (await fetch(`${base}/v1/antigravity/steps?id=00000000-0000-0000-0000-000000000000`, { headers: { 'x-t3-plugins-token': 'test-token-123' } })).json();
@@ -689,6 +697,158 @@ test('helper parses gen_metadata protobuf and serves authenticated read-only ste
     assert.equal(hit.steps[0].outputTokens, 600);
     assert.equal(hit.steps[0].ttftSec, 5.25);
   } finally {
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('classifyUpdateComparison protects local-ahead, diverged, and local-only commits', () => {
+  const a = 'a'.repeat(40);
+  const b = 'b'.repeat(40);
+  assert.equal(classifyUpdateComparison(a, a, null).status, 'up_to_date');
+  assert.equal(classifyUpdateComparison(a, b, 'not_found').status, 'local_only');
+  assert.equal(classifyUpdateComparison(a, b, { ahead_by: 0, behind_by: 2 }).status, 'ahead');
+  assert.equal(classifyUpdateComparison(a, b, { ahead_by: 0, behind_by: 2 }).hasUpdate, false);
+  const div = classifyUpdateComparison(a, b, { ahead_by: 3, behind_by: 1 });
+  assert.equal(div.status, 'diverged');
+  assert.equal(div.hasUpdate, false);
+  const upd = classifyUpdateComparison(a, b, { ahead_by: 2, behind_by: 0 });
+  assert.equal(upd.status, 'update_available');
+  assert.equal(upd.hasUpdate, true);
+  assert.equal(upd.behindBy, 2);
+});
+
+test('helper update endpoints cache ETag, guard dirty git repos, validate tarballs, and roll back on failure', async () => {
+  const oldSha = '1'.repeat(40);
+  const newSha = '2'.repeat(40);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't3-upd-test-'));
+  const stateDir = path.join(tmp, 't3-plugins');
+  const srcDir = path.join(stateDir, 'src');
+  fs.mkdirSync(srcDir, { recursive: true });
+  fs.writeFileSync(path.join(srcDir, 'marker.txt'), 'old-version');
+
+  const makeTarball = (files) => {
+    const stage = fs.mkdtempSync(path.join(os.tmpdir(), 't3-tar-'));
+    const top = path.join(stage, `cli117-t3-plugins-${newSha}`);
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(top, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content);
+    }
+    const tgz = path.join(stage, 'out.tar.gz');
+    execFileSync('tar', ['-czf', tgz, '-C', stage, path.basename(top)]);
+    const buf = fs.readFileSync(tgz);
+    fs.rmSync(stage, { recursive: true, force: true });
+    return buf;
+  };
+
+  const validTar = makeTarball({
+    'sync.mjs': 'export const ok = 1;\n',
+    'helper.mjs': 'export const ok = 1;\n',
+    'ext/core/ws-hook.js': '(() => {})();\n',
+    'ext/core/loader.js': 'export const ok = 1;\n',
+  });
+  const badSyntaxTar = makeTarball({
+    'sync.mjs': 'export const = ;\n',
+    'helper.mjs': 'export const ok = 1;\n',
+    'ext/core/ws-hook.js': '(() => {})();\n',
+    'ext/core/loader.js': 'export const ok = 1;\n',
+  });
+
+  // Create a dirty git repo for protection test
+  const repoDir = path.join(tmp, 'repo');
+  fs.mkdirSync(repoDir);
+  execFileSync('git', ['-C', repoDir, 'init', '-q', '-b', 'main']);
+  execFileSync('git', ['-C', repoDir, 'config', 'user.email', 't@example.com']);
+  execFileSync('git', ['-C', repoDir, 'config', 'user.name', 't']);
+  fs.writeFileSync(path.join(repoDir, 'a.txt'), '1');
+  execFileSync('git', ['-C', repoDir, 'add', '.']);
+  execFileSync('git', ['-C', repoDir, 'commit', '-q', '-m', 'init']);
+  const gitHead = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(path.join(repoDir, 'a.txt'), 'dirty');
+
+  fs.writeFileSync(path.join(stateDir, 'source.json'), JSON.stringify({
+    mode: 'git', repoDir, srcDir, commitSha: gitHead, outDir: path.join(tmp, 'out'),
+  }));
+
+  let headCalls = 0;
+  let activeTar = validTar;
+  let syncShouldFail = false;
+  let syncInvocations = 0;
+  const mockFetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.endsWith('/commits/main')) {
+      headCalls += 1;
+      if (opts.headers?.['if-none-match'] === '"etag-1"') return new Response(null, { status: 304 });
+      return new Response(JSON.stringify({ sha: newSha }), { status: 200, headers: { etag: '"etag-1"' } });
+    }
+    if (u.includes('/compare/')) {
+      return new Response(JSON.stringify({
+        ahead_by: 1,
+        behind_by: 0,
+        commits: [{ sha: newSha, commit: { message: 'feat: shiny\n\nbody' } }],
+      }), { status: 200 });
+    }
+    if (u.includes('/tar.gz/')) {
+      return new Response(activeTar, { status: 200 });
+    }
+    return new Response(null, { status: 404 });
+  };
+
+  const srv = createHelperServer({
+    t3Home: tmp,
+    token: 'tok',
+    fetchImpl: mockFetch,
+    runSyncImpl: async () => {
+      syncInvocations += 1;
+      if (syncShouldFail) throw new Error('sync boom');
+    },
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const hdrs = { 'x-t3-plugins-token': 'tok', 'content-type': 'application/json' };
+  try {
+    // 1. Dirty git repo is blocked (409) and ETag is sent on second check.
+    const c1 = await (await fetch(`${base}/v1/update/check`, { headers: hdrs })).json();
+    assert.equal(c1.hasUpdate, true);
+    assert.equal(c1.canApply, false);
+    assert.equal(c1.commits[0].message, 'feat: shiny');
+    assert.equal((await fetch(`${base}/v1/update`, { method: 'POST', headers: hdrs, body: '{}' })).status, 409);
+    assert.ok(headCalls >= 2);
+
+    // 2. Switch to managed mode: invalid SHA -> 400, stale SHA -> 409.
+    fs.writeFileSync(path.join(stateDir, 'source.json'), JSON.stringify({
+      mode: 'managed', repoDir: null, srcDir, commitSha: oldSha, outDir: path.join(tmp, 'out'),
+    }));
+    assert.equal((await fetch(`${base}/v1/update`, { method: 'POST', headers: hdrs, body: JSON.stringify({ targetSha: 'bad' }) })).status, 400);
+    assert.equal((await fetch(`${base}/v1/update`, { method: 'POST', headers: hdrs, body: JSON.stringify({ targetSha: oldSha }) })).status, 409);
+
+    // 3. Bad syntax tarball is rejected before swap.
+    activeTar = badSyntaxTar;
+    const badRes = await fetch(`${base}/v1/update`, { method: 'POST', headers: hdrs, body: JSON.stringify({ targetSha: newSha }) });
+    assert.equal(badRes.status, 500);
+    assert.equal(fs.readFileSync(path.join(srcDir, 'marker.txt'), 'utf8'), 'old-version');
+
+    // 4. sync failure rolls back src from .prev.
+    activeTar = validTar;
+    syncShouldFail = true;
+    const failRes = await fetch(`${base}/v1/update`, { method: 'POST', headers: hdrs, body: JSON.stringify({ targetSha: newSha }) });
+    assert.equal(failRes.status, 500);
+    assert.equal(fs.readFileSync(path.join(srcDir, 'marker.txt'), 'utf8'), 'old-version');
+
+    // 5. Clean managed update succeeds, writes .commit, backs up .prev, cleans staging.
+    syncShouldFail = false;
+    const okRes = await (await fetch(`${base}/v1/update`, { method: 'POST', headers: hdrs, body: JSON.stringify({ targetSha: newSha }) })).json();
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.updated, true);
+    assert.equal(okRes.updatedTo, newSha);
+    assert.equal(fs.readFileSync(path.join(srcDir, '.commit'), 'utf8').trim(), newSha);
+    assert.equal(fs.readFileSync(path.join(stateDir, '.prev', 'marker.txt'), 'utf8'), 'old-version');
+    assert.ok(syncInvocations >= 2);
+    assert.equal(fs.readdirSync(stateDir).some((n) => n.startsWith('.staging-')), false);
+  } finally {
+    srv.closeAllConnections?.();
     await new Promise((r) => srv.close(r));
     fs.rmSync(tmp, { recursive: true, force: true });
   }

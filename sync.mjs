@@ -20,6 +20,11 @@ const HELPER_SRC_FILE = path.join(__dirname, 'helper.mjs');
 const STATE_DIR = path.join(T3_HOME, 't3-plugins');
 const HELPER_DST_FILE = path.join(STATE_DIR, 'helper.mjs');
 const HELPER_CFG_FILE = path.join(STATE_DIR, 'helper.json');
+const SOURCE_FILE = path.join(STATE_DIR, 'source.json');
+const MANAGED_SRC_DIR = path.join(STATE_DIR, 'src');
+const UPDATE_REPO = 'cli117/t3-plugins';
+const UPDATE_BRANCH = 'main';
+const SHA_RE = /^[0-9a-f]{40}$/i;
 const DEFAULT_HELPER_HOST = '127.0.0.1';
 const DEFAULT_HELPER_PORT = 43773;
 const MANIFEST_NAME = '.t3-plugins-manifest.json';
@@ -308,7 +313,39 @@ function isAgentLoaded(label) {
   return spawnSync('launchctl', ['print', `gui/${uid}/${label}`], { stdio: 'ignore' }).status === 0;
 }
 
+function detectCommitSha(dir) {
+  if (fs.existsSync(path.join(dir, '.git'))) {
+    const res = spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 2000 });
+    const sha = res.status === 0 ? res.stdout.trim() : '';
+    if (SHA_RE.test(sha)) return sha.toLowerCase();
+  }
+  const commitFile = path.join(dir, '.commit');
+  if (fs.existsSync(commitFile)) {
+    const sha = fs.readFileSync(commitFile, 'utf8').trim();
+    if (SHA_RE.test(sha)) return sha.toLowerCase();
+  }
+  return null;
+}
+
+function writeSourceMeta({ appPath, outDir, commitSha }) {
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  const isManaged = path.resolve(__dirname) === path.resolve(MANAGED_SRC_DIR);
+  const hasGit = !isManaged && fs.existsSync(path.join(__dirname, '.git'));
+  const payload = {
+    repo: UPDATE_REPO,
+    branch: UPDATE_BRANCH,
+    mode: hasGit ? 'git' : 'managed',
+    repoDir: hasGit ? __dirname : null,
+    srcDir: MANAGED_SRC_DIR,
+    commitSha,
+    appPath,
+    outDir: path.resolve(outDir),
+  };
+  fs.writeFileSync(SOURCE_FILE, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+}
+
 function restartHelperIfLoaded() {
+  if (process.env.T3_PLUGINS_SELF_UPDATE === '1') return;
   if (!isAgentLoaded(HELPER_AGENT_LABEL)) return;
   const uid = process.getuid();
   spawnSync('launchctl', ['kickstart', '-k', `gui/${uid}/${HELPER_AGENT_LABEL}`], { stdio: 'ignore' });
@@ -342,9 +379,13 @@ function doSync(opts) {
   const t3Version = getAppVersion(appPath);
   const asarSig = getRealAsarSig(asarPath);
   const extHash = hashDirectory(EXT_SRC_DIR);
+  const commitSha = detectCommitSha(__dirname);
   const prev = readManifest(opts.out);
   const indexDst = path.join(opts.out, 'index.html');
   const asarChanged = !prev || prev.appPath !== appPath || prev.asarSig !== asarSig;
+  if (helperCfg || opts.install) {
+    writeSourceMeta({ appPath, outDir: opts.out, commitSha });
+  }
 
   if (
     !opts.force &&
@@ -352,6 +393,7 @@ function doSync(opts) {
     !asarChanged &&
     prev.t3Version === t3Version &&
     prev.extHash === extHash &&
+    (prev.commitSha || null) === commitSha &&
     (prev.helperSig || 'none') === helperSig &&
     fs.existsSync(indexDst) &&
     fs.readFileSync(indexDst, 'utf8').includes(INJECT_START)
@@ -377,6 +419,7 @@ function doSync(opts) {
   const meta = {
     t3Version,
     extHash,
+    commitSha,
     syncedAt: new Date().toISOString(),
     ...(helperCfg ? { helper: { url: helperCfg.url, token: helperCfg.token } } : {}),
   };
@@ -387,7 +430,7 @@ function doSync(opts) {
 
   fs.writeFileSync(
     path.join(opts.out, MANIFEST_NAME),
-    JSON.stringify({ appPath, t3Version, asarSig, extHash, helperSig, syncedAt: meta.syncedAt }, null, 2) + '\n',
+    JSON.stringify({ appPath, t3Version, asarSig, extHash, commitSha, helperSig, syncedAt: meta.syncedAt }, null, 2) + '\n',
     'utf8',
   );
 
@@ -492,6 +535,8 @@ function installHelper(opts) {
     <string>1</string>
     <key>T3CODE_HOME</key>
     <string>${escapeXml(T3_HOME)}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>ProgramArguments</key>
   <array>
@@ -536,6 +581,7 @@ function uninstallHelper({ removeFiles = true } = {}) {
   if (removeFiles) {
     if (fs.existsSync(HELPER_CFG_FILE)) fs.rmSync(HELPER_CFG_FILE);
     if (fs.existsSync(HELPER_DST_FILE)) fs.rmSync(HELPER_DST_FILE);
+    if (fs.existsSync(SOURCE_FILE)) fs.rmSync(SOURCE_FILE);
   }
 }
 

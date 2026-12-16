@@ -23,7 +23,7 @@
 ## 快速使用（macOS）
 
 ```bash
-# 一键安装：同步官方前端、安装自动同步监听、安装并启动本机只读 Antigravity 子步统计服务
+# 一键安装：同步官方前端、安装自动同步监听、安装并启动本机伴生服务（含 Antigravity 子步统计与应用内更新）
 node sync.mjs --install
 ```
 
@@ -54,14 +54,16 @@ node sync.mjs --disable           # 清除 desktop-settings.json 中的自定义
 T3 的「使用自定义前端」目录模式是从 `~/.t3/custom-frontend` 读取网页文件，而不是直接读取 `app.asar`。运行 `--install` 后，macOS `launchd` 会注册两个后台任务：
 
 - `com.cli117.t3-plugins-sync`：按事件监听 `T3 Code (Beta).app/Contents/Info.plist`、`ext/` 与 `helper.mjs`，有变动时自动增量同步并更新 `index.html` 触发 T3 热重载（平时不常驻内存）。
-- `com.cli117.t3-plugins-helper`（`--no-helper` 可跳过）：复制到 `~/.t3/t3-plugins/helper.mjs` 并开机常驻，默认仅绑定 `127.0.0.1:43773`，以只读方式打开 SQLite，仅返回 token 数量与耗时数字（绝不返回对话原文），并校验 `Origin`（仅允许 `t3code://app` / `localhost` / `127.0.0.1`）与安装时生成的随机 token（权限 `0600` 存于 `~/.t3/t3-plugins/helper.json`）。未安装或访问远程环境时前端自动静默回退到纯前端模式。
+- `com.cli117.t3-plugins-helper`（`--no-helper` 可跳过）：复制到 `~/.t3/t3-plugins/helper.mjs` 并开机常驻，默认仅绑定 `127.0.0.1:43773`，强制校验 `Origin`（仅允许 `t3code://app` / `t3code-dev://app` / `localhost` / `127.0.0.1`）与安装时生成的随机 token（权限 `0600` 存于 `~/.t3/t3-plugins/helper.json`）。提供两项能力：
+  1. 只读打开本机 Antigravity SQLite，仅返回 token 数量与耗时数字（绝不返回对话原文）；未安装或访问远程环境时前端自动静默回退到纯前端模式。
+  2. 插件集应用内更新（跟踪写死的 `cli117/t3-plugins` `main` 分支，**自动检查默认关闭**，可在设置「总览与通用」手动点击「检查更新」；开启自动检查后，发现新版本会在右上角浮条显示 `↑ 更新` 按钮）。从本地 git 仓库安装时走 `git pull --ff-only`（有未提交改动或未推送提交时拒绝覆盖）；脱离 git 仓库时下载锁定 40 位 SHA 的 tarball 到临时目录，校验路径/无软链与 `node --check` 通过后原子替换 `~/.t3/t3-plugins/src/`（保留 `.prev` 备份并支持失败回滚），更新完由 T3 自动热重载。
 
 ## 目录结构
 
 ```text
 t3-plugins/
 ├── sync.mjs                   # 增量同步脚本、一键安装与 launchd 管理
-├── helper.mjs                 # 可选本机只读 Antigravity 子步指标服务（默认仅监听 127.0.0.1）
+├── helper.mjs                 # 可选本机伴生服务（Antigravity 子步指标 + 应用内更新，默认仅监听 127.0.0.1）
 ├── ext/
 │   ├── core/
 │   │   ├── ws-hook.js         # 拦截并复用 T3 RPC WebSocket（零侵入透传）

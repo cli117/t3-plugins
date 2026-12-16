@@ -82,7 +82,11 @@ const STYLES = `
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
+.pill-btn[hidden] { display: none; }
 .pill-btn:hover { background: var(--bg-hover); }
+.pill-btn:disabled { opacity: 0.6; cursor: wait; }
+.pill-btn.update-pill { background: var(--accent-bg); color: var(--accent); font-weight: 500; }
+.pill-btn.update-pill:hover:not(:disabled) { filter: brightness(1.06); }
 .pill-btn.icon-only { padding: 0; width: 22px; justify-content: center; color: var(--muted); }
 .pill-btn.icon-only:hover { color: var(--text); }
 .dot {
@@ -228,6 +232,11 @@ const STYLES = `
 .pane-title { font-size: 14.5px; font-weight: 600; margin: 0; }
 .pane-section-title { font-size: 11.5px; font-weight: 600; color: var(--muted); margin-top: 4px; }
 .chev { color: var(--muted); font-size: 14px; line-height: 1; cursor: pointer; padding: 0 2px; }
+.field-hint { font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+.commit-list { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+.commit-row { display: flex; gap: 6px; min-width: 0; }
+.commit-sha { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--accent); flex: none; }
+.commit-msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modal-head {
   display: flex;
   align-items: center;
@@ -464,11 +473,12 @@ export function createUiHost({ config, store, plugins }) {
   const dock = document.createElement('div');
   dock.className = 'dock';
   const settingsIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>`;
-  dock.innerHTML = `<span class="dock-handle" title="拖动位置">⋮</span><div class="dock-slots"></div><button class="pill-btn icon-only" data-role="settings" title="T3 插件集设置 (Alt+Shift+P)" aria-label="插件设置">${settingsIcon}</button>`;
+  dock.innerHTML = `<span class="dock-handle" title="拖动位置">⋮</span><div class="dock-slots"></div><button class="pill-btn update-pill" data-role="update" hidden>↑ 更新</button><button class="pill-btn icon-only" data-role="settings" title="T3 插件集设置 (Alt+Shift+P)" aria-label="插件设置">${settingsIcon}</button>`;
   shadow.appendChild(dock);
 
   const slotsEl = dock.querySelector('.dock-slots');
   const handleEl = dock.querySelector('.dock-handle');
+  const updateDockBtn = dock.querySelector('[data-role="update"]');
   const settingsBtn = dock.querySelector('[data-role="settings"]');
 
   const popover = document.createElement('div');
@@ -597,9 +607,187 @@ export function createUiHost({ config, store, plugins }) {
     }
   });
 
+  const UPDATE_REPO = 'cli117/t3-plugins';
+  const AUTO_CHECK_DELAY_MS = 12000;
+  const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1000;
   let selectedSettingsTab = 'overview';
   let helperStatus = { kind: '', text: '未安装' };
   let helperBadgeEl = null;
+  let updateState = {
+    phase: 'idle', // 'idle' | 'checking' | 'ready' | 'updating' | 'done' | 'error'
+    hasUpdate: false,
+    canApply: false,
+    status: null,
+    mode: null,
+    currentSha: null,
+    latestSha: null,
+    behindBy: null,
+    localAheadBy: 0,
+    blockReason: null,
+    commits: [],
+    error: null,
+    checkedAt: 0,
+  };
+  let autoCheckDelayTimer = null;
+  let autoCheckIntervalTimer = null;
+
+  function shortSha(sha) {
+    return typeof sha === 'string' && sha.length >= 7 ? sha.slice(0, 7) : '';
+  }
+
+  function refreshOverviewIfOpen() {
+    if (activeModalId === 'settings' && selectedSettingsTab === 'overview' && !backdrop.hidden) {
+      renderSettingsModal(backdrop);
+    }
+  }
+
+  function syncUpdateDockBtn() {
+    const autoOn = Boolean(config.getUi().autoCheckUpdate);
+    const show = updateState.phase === 'updating' || (autoOn && updateState.hasUpdate);
+    updateDockBtn.hidden = !show;
+    if (updateState.phase === 'updating') {
+      updateDockBtn.disabled = true;
+      updateDockBtn.textContent = '更新中…';
+      updateDockBtn.title = '正在更新 T3 插件集…';
+    } else if (show) {
+      updateDockBtn.disabled = false;
+      updateDockBtn.textContent =
+        typeof updateState.behindBy === 'number' && updateState.behindBy > 0
+          ? `↑ 更新 (${updateState.behindBy})`
+          : '↑ 更新';
+      const target = shortSha(updateState.latestSha);
+      updateDockBtn.title = updateState.canApply
+        ? `发现新版本${target ? ` (${target})` : ''}，点击立即更新`
+        : `发现新版本${target ? ` (${target})` : ''}，点击查看详情`;
+    }
+  }
+
+  async function checkForUpdate({ silent = false } = {}) {
+    if (updateState.phase === 'checking' || updateState.phase === 'updating') return;
+    const meta = window.__T3_EXT_META__ || {};
+    updateState = { ...updateState, phase: 'checking', error: null };
+    if (!silent) refreshOverviewIfOpen();
+    try {
+      if (meta.helper?.url && meta.helper?.token) {
+        const res = await fetch(`${meta.helper.url}/v1/update/check`, {
+          headers: { 'X-T3-Plugins-Token': meta.helper.token },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.message || `检查失败 (HTTP ${res.status})`);
+        updateState = {
+          phase: 'ready',
+          hasUpdate: Boolean(data.hasUpdate),
+          canApply: Boolean(data.canApply),
+          status: data.status || null,
+          mode: data.mode || null,
+          currentSha: data.currentSha || meta.commitSha || null,
+          latestSha: data.latestSha || null,
+          behindBy: data.behindBy ?? null,
+          localAheadBy: data.localAheadBy || 0,
+          blockReason: data.blockReason || null,
+          commits: Array.isArray(data.commits) ? data.commits : [],
+          error: null,
+          checkedAt: Date.now(),
+        };
+      } else {
+        const res = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/commits/main`, {
+          headers: { accept: 'application/vnd.github+json' },
+        });
+        if (!res.ok) throw new Error(`GitHub API HTTP ${res.status}`);
+        const data = await res.json();
+        const latest = typeof data?.sha === 'string' ? data.sha.toLowerCase() : null;
+        const current = typeof meta.commitSha === 'string' ? meta.commitSha.toLowerCase() : null;
+        const hasUpdate = Boolean(latest && (!current || current !== latest));
+        updateState = {
+          phase: 'ready',
+          hasUpdate,
+          canApply: false,
+          status: hasUpdate ? 'update_available' : 'up_to_date',
+          mode: 'frontend',
+          currentSha: current,
+          latestSha: latest,
+          behindBy: null,
+          localAheadBy: 0,
+          blockReason: hasUpdate ? '纯前端模式无法自动写盘，请在终端执行 git pull && node sync.mjs' : null,
+          commits: hasUpdate && data?.commit?.message
+            ? [{ sha: shortSha(latest), message: String(data.commit.message).split('\n')[0].slice(0, 120) }]
+            : [],
+          error: null,
+          checkedAt: Date.now(),
+        };
+      }
+    } catch (err) {
+      updateState = {
+        ...updateState,
+        phase: 'error',
+        error: meta.helper?.url && err?.name === 'TypeError'
+          ? '本机服务未运行，请确认已执行 node sync.mjs --install'
+          : err?.message || '检查更新失败',
+        checkedAt: Date.now(),
+      };
+    } finally {
+      syncUpdateDockBtn();
+      refreshOverviewIfOpen();
+    }
+  }
+
+  async function applyUpdate({ openOnError = false } = {}) {
+    if (updateState.phase === 'updating' || !updateState.canApply) return;
+    const meta = window.__T3_EXT_META__ || {};
+    if (!meta.helper?.url || !meta.helper?.token) return;
+    const targetSha = updateState.latestSha;
+    updateState = { ...updateState, phase: 'updating', error: null };
+    syncUpdateDockBtn();
+    refreshOverviewIfOpen();
+    try {
+      const res = await fetch(`${meta.helper.url}/v1/update`, {
+        method: 'POST',
+        headers: {
+          'X-T3-Plugins-Token': meta.helper.token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(targetSha ? { targetSha } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.reason || data.message || data.error || `HTTP ${res.status}`);
+      updateState = {
+        ...updateState,
+        phase: 'done',
+        hasUpdate: false,
+        canApply: false,
+        status: 'up_to_date',
+        currentSha: data.updatedTo || data.currentSha || updateState.currentSha,
+        latestSha: data.updatedTo || updateState.latestSha,
+        behindBy: 0,
+        commits: [],
+        error: null,
+      };
+    } catch (err) {
+      updateState = {
+        ...updateState,
+        phase: 'ready',
+        error: err?.message || '更新失败',
+      };
+      if (openOnError) openSettingsModal('overview');
+    } finally {
+      syncUpdateDockBtn();
+      refreshOverviewIfOpen();
+    }
+  }
+
+  function scheduleAutoCheck() {
+    if (autoCheckDelayTimer !== null) {
+      clearTimeout(autoCheckDelayTimer);
+      autoCheckDelayTimer = null;
+    }
+    if (autoCheckIntervalTimer !== null) {
+      clearInterval(autoCheckIntervalTimer);
+      autoCheckIntervalTimer = null;
+    }
+    if (!config.getUi().autoCheckUpdate) return;
+    autoCheckDelayTimer = setTimeout(() => void checkForUpdate({ silent: true }), AUTO_CHECK_DELAY_MS);
+    autoCheckIntervalTimer = setInterval(() => void checkForUpdate({ silent: true }), AUTO_CHECK_INTERVAL_MS);
+  }
 
   function makeSwitch(checked, ariaLabel, onChange) {
     const sw = document.createElement('label');
@@ -808,6 +996,134 @@ export function createUiHost({ config, store, plugins }) {
         pane.appendChild(row);
       }
 
+      const updTitle = document.createElement('div');
+      updTitle.className = 'pane-section-title';
+      updTitle.textContent = '插件更新';
+      pane.appendChild(updTitle);
+
+      const updCard = document.createElement('div');
+      updCard.className = 'card';
+      const autoRow = document.createElement('div');
+      autoRow.className = 'field';
+      const autoLabelBox = document.createElement('div');
+      autoLabelBox.style.flex = '1';
+      const autoLbl = document.createElement('label');
+      autoLbl.textContent = '自动检查更新';
+      const autoHint = document.createElement('div');
+      autoHint.className = 'field-hint';
+      autoHint.textContent = '跟踪 GitHub main 分支；开启后发现新版会在右上角浮条显示更新按钮';
+      autoLabelBox.append(autoLbl, autoHint);
+      autoRow.append(
+        autoLabelBox,
+        makeSwitch(Boolean(config.getUi().autoCheckUpdate), '自动检查更新', (val) => {
+          config.updateUi({ autoCheckUpdate: val });
+          syncUpdateDockBtn();
+          scheduleAutoCheck();
+          if (val && !updateState.checkedAt) void checkForUpdate();
+        }),
+      );
+      updCard.appendChild(autoRow);
+
+      const updActionWrap = document.createElement('div');
+      updActionWrap.className = 'fields';
+      const updBar = document.createElement('div');
+      updBar.className = 'between';
+      const updInfo = document.createElement('div');
+      updInfo.className = 'row';
+      const curVer = shortSha(updateState.currentSha || meta.commitSha) || meta.extHash || '?';
+      const curEl = document.createElement('span');
+      curEl.className = 'muted';
+      curEl.style.fontSize = '11.5px';
+      curEl.textContent = `当前 ${curVer}`;
+      updInfo.appendChild(curEl);
+
+      const statusBadge = document.createElement('span');
+      if (updateState.phase === 'checking') {
+        statusBadge.className = 'badge';
+        statusBadge.textContent = '检查中…';
+      } else if (updateState.phase === 'updating') {
+        statusBadge.className = 'badge accent';
+        statusBadge.textContent = '更新中…';
+      } else if (updateState.phase === 'done') {
+        statusBadge.className = 'badge ok';
+        statusBadge.textContent = '已更新';
+      } else if (updateState.hasUpdate) {
+        statusBadge.className = 'badge accent';
+        statusBadge.textContent =
+          typeof updateState.behindBy === 'number' && updateState.behindBy > 0
+            ? `可更新 · ${updateState.behindBy} 个提交`
+            : `可更新 · ${shortSha(updateState.latestSha)}`;
+      } else if (updateState.status === 'up_to_date') {
+        statusBadge.className = 'badge ok';
+        statusBadge.textContent = '已是最新';
+      } else if (updateState.status === 'ahead') {
+        statusBadge.className = 'badge warn';
+        statusBadge.textContent = `本地领先 ${updateState.localAheadBy} 个提交`;
+      } else if (updateState.status === 'diverged') {
+        statusBadge.className = 'badge warn';
+        statusBadge.textContent = '与远端已分叉';
+      } else if (updateState.status === 'local_only') {
+        statusBadge.className = 'badge';
+        statusBadge.textContent = '本地未推送提交';
+      }
+      if (statusBadge.textContent) updInfo.appendChild(statusBadge);
+
+      const updBtns = document.createElement('div');
+      updBtns.className = 'row';
+      const checkBtn = document.createElement('button');
+      checkBtn.className = 'btn';
+      checkBtn.textContent = updateState.phase === 'checking' ? '检查中…' : '检查更新';
+      checkBtn.disabled = updateState.phase === 'checking' || updateState.phase === 'updating';
+      checkBtn.addEventListener('click', () => void checkForUpdate());
+      updBtns.appendChild(checkBtn);
+      if (updateState.hasUpdate && updateState.canApply) {
+        const applyBtn = document.createElement('button');
+        applyBtn.className = 'btn primary';
+        applyBtn.textContent = updateState.phase === 'updating' ? '更新中…' : '立即更新';
+        applyBtn.disabled = updateState.phase === 'updating';
+        applyBtn.addEventListener('click', () => void applyUpdate());
+        updBtns.appendChild(applyBtn);
+      }
+      updBar.append(updInfo, updBtns);
+      updActionWrap.appendChild(updBar);
+
+      if (updateState.hasUpdate && updateState.commits.length > 0) {
+        const cl = document.createElement('div');
+        cl.className = 'commit-list';
+        for (const c of updateState.commits) {
+          const cr = document.createElement('div');
+          cr.className = 'commit-row';
+          const cs = document.createElement('span');
+          cs.className = 'commit-sha';
+          cs.textContent = c.sha;
+          const cm = document.createElement('span');
+          cm.className = 'commit-msg';
+          cm.textContent = c.message;
+          cr.append(cs, cm);
+          cl.appendChild(cr);
+        }
+        updActionWrap.appendChild(cl);
+      }
+      if (updateState.blockReason) {
+        const bm = document.createElement('div');
+        bm.className = 'status-msg';
+        bm.textContent = updateState.blockReason;
+        updActionWrap.appendChild(bm);
+      }
+      if (updateState.error) {
+        const em = document.createElement('div');
+        em.className = 'status-msg err';
+        em.textContent = updateState.error;
+        updActionWrap.appendChild(em);
+      } else if (updateState.phase === 'done') {
+        const dm = document.createElement('div');
+        dm.className = 'status-msg ok';
+        dm.textContent = `已更新至 ${shortSha(updateState.currentSha)}，T3 将自动刷新。`;
+        updActionWrap.appendChild(dm);
+      }
+      updCard.appendChild(updActionWrap);
+      pane.appendChild(updCard);
+
       const genTitle = document.createElement('div');
       genTitle.className = 'pane-section-title';
       genTitle.textContent = '通用';
@@ -855,6 +1171,8 @@ export function createUiHost({ config, store, plugins }) {
           if (!file) return;
           try {
             config.importJson(await file.text());
+            syncUpdateDockBtn();
+            scheduleAutoCheck();
             renderSettingsModal(container);
             const nextMsg = container.querySelector('.status-msg');
             if (nextMsg) {
@@ -1016,9 +1334,16 @@ export function createUiHost({ config, store, plugins }) {
     backdrop.hidden = false;
     renderSettingsModal(backdrop);
     void probeHelperStatus();
+    if (config.getUi().autoCheckUpdate && Date.now() - updateState.checkedAt > 5 * 60 * 1000) {
+      void checkForUpdate({ silent: true });
+    }
   }
 
   settingsBtn.addEventListener('click', () => openSettingsModal());
+  updateDockBtn.addEventListener('click', () => {
+    if (updateState.canApply) void applyUpdate({ openOnError: true });
+    else openSettingsModal('overview');
+  });
 
   const themeObserver = new MutationObserver(() => {
     host.setAttribute('data-theme', detectTheme());
@@ -1041,6 +1366,8 @@ export function createUiHost({ config, store, plugins }) {
     if (document.body) attach();
     else window.addEventListener('DOMContentLoaded', attach, { once: true });
     installDrag();
+    syncUpdateDockBtn();
+    scheduleAutoCheck();
   }
 
   return {
