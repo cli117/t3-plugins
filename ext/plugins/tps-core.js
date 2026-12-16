@@ -130,9 +130,11 @@ export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming', bur
   }
 
   const totalInput =
-    typeof turn.inputTokens === 'number' || typeof turn.cachedInputTokens === 'number'
-      ? (turn.inputTokens || 0) + (turn.cachedInputTokens || 0)
-      : null;
+    typeof turn.inputTokens === 'number' && typeof turn.cachedInputTokens === 'number'
+      ? Math.max(turn.inputTokens, turn.cachedInputTokens)
+      : typeof turn.inputTokens === 'number'
+        ? turn.inputTokens
+        : turn.cachedInputTokens;
   const cacheHitRate =
     totalInput && totalInput > 0 && typeof turn.cachedInputTokens === 'number'
       ? turn.cachedInputTokens / totalInput
@@ -183,6 +185,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         model: null,
         provider: null,
         latestRunStartMs: null,
+        contextUsage: null,
       };
       threads.set(threadId, st);
     }
@@ -311,6 +314,16 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
           if (typeof item.markdown === 'string') st.charLenById.set(`item:${item.id}`, item.markdown.length);
         }
       }
+      if (Array.isArray(projection?.providerThreads)) {
+        for (const pt of projection.providerThreads) {
+          if (pt?.contextUsage && typeof pt.contextUsage.usedTokens === 'number') {
+            st.contextUsage = {
+              usedTokens: pt.contextUsage.usedTokens,
+              maxTokens: pt.contextUsage.maxTokens ?? null,
+            };
+          }
+        }
+      }
       if (Array.isArray(projection?.providerTurns) && projection.providerTurns.length > 0) {
         const sorted = [...projection.providerTurns].sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
         for (const pt of sorted) {
@@ -380,6 +393,16 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
       if (!payload || typeof payload !== 'object') return;
       const ts = parseIsoMs(event.occurredAt, at);
       if (event.providerInstanceId) st.provider = event.providerInstanceId;
+
+      if (event.type === 'provider-thread.created' || event.type === 'provider-thread.updated') {
+        if (payload.contextUsage && typeof payload.contextUsage.usedTokens === 'number') {
+          st.contextUsage = {
+            usedTokens: payload.contextUsage.usedTokens,
+            maxTokens: payload.contextUsage.maxTokens ?? null,
+          };
+        }
+        return;
+      }
 
       if (event.type === 'run.created' || event.type === 'run.updated') {
         if (payload.modelSelection?.model) st.model = payload.modelSelection.model;
@@ -486,7 +509,11 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
     getView(threadId, { nowMs = Date.now(), mode = 'streaming' } = {}) {
       const st = threads.get(threadId);
       if (!st) return { current: null, history: [] };
-      const current = computeMetrics(st.active, nowMs, mode, burstGapMs);
+      const withCtx = (turn) =>
+        turn && turn.usedTokens === null && st.contextUsage
+          ? { ...turn, usedTokens: st.contextUsage.usedTokens, maxTokens: st.contextUsage.maxTokens }
+          : turn;
+      const current = computeMetrics(withCtx(st.active), nowMs, mode, burstGapMs);
       const history = st.history.map((h) => ({
         id: h.id,
         ...computeMetrics(h, nowMs, mode, burstGapMs),

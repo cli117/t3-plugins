@@ -224,6 +224,12 @@ export const tpsMeterPlugin = {
       store.on('route:change', render),
     ];
 
+    const initialThreadId = currentThreadId();
+    if (initialThreadId) {
+      const snap = store.getThreadSnapshot(initialThreadId);
+      if (snap) tracker.onSnapshot(initialThreadId, snap.projection, snap.at);
+    }
+
     ui.setDockSlot('tps-meter', btn);
     render();
 

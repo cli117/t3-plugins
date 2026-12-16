@@ -1,7 +1,19 @@
 import { decodeShellEnvelope, decodeThreadEnvelope } from './compact.js';
 
+export function getRoutePath(
+  loc = location,
+  isDesktop = typeof window !== 'undefined' && window.desktopBridge !== undefined,
+) {
+  if (isDesktop) {
+    const hash = String(loc.hash || '');
+    const afterHash = hash.startsWith('#') ? hash.slice(1).split('#')[0] : '';
+    return afterHash || '/';
+  }
+  return String(loc.pathname || '/');
+}
+
 export function parseRoute(pathname) {
-  const parts = String(pathname || '/').split('/').filter(Boolean);
+  const parts = String(pathname || '/').split('?')[0].split('/').filter(Boolean);
   if (parts.length === 0) return { kind: 'home', environmentId: null, threadId: null };
   if (parts[0] === 'linked' && parts.length >= 4) {
     return { kind: 'thread', environmentId: parts[2], threadId: decodeURIComponent(parts[3]) };
@@ -25,7 +37,9 @@ export function createStore(wsHook) {
   const projectsByKey = new Map(); // `${socketId}:${projectId}` -> project
   const threadsByKey = new Map(); // `${socketId}:${threadId}` -> threadRecord
   const olderSettledBySocket = new Map(); // socketId -> { count, loadedAll }
-  let route = parseRoute(location.pathname);
+  const lastSnapshotByThread = new Map(); // threadId -> { projection, at }
+  let started = false;
+  let route = parseRoute(getRoutePath());
 
   function on(event, fn) {
     let set = handlers.get(event);
@@ -136,6 +150,11 @@ export function createStore(wsHook) {
     const env = decodeThreadEnvelope(value);
     if (!env || typeof env !== 'object') return;
     if (env.kind === 'snapshot' && env.projection) {
+      lastSnapshotByThread.delete(threadId);
+      lastSnapshotByThread.set(threadId, { projection: env.projection, at });
+      if (lastSnapshotByThread.size > 20) {
+        lastSnapshotByThread.delete(lastSnapshotByThread.keys().next().value);
+      }
       emit('thread:snapshot', { socketId, threadId, projection: env.projection, at });
     } else if (env.kind === 'event' && env.event) {
       emit('thread:event', { socketId, threadId, event: env.event, at });
@@ -211,7 +230,7 @@ export function createStore(wsHook) {
   }
 
   function checkRoute() {
-    const next = parseRoute(location.pathname);
+    const next = parseRoute(getRoutePath());
     if (next.threadId !== route.threadId || next.environmentId !== route.environmentId || next.kind !== route.kind) {
       route = next;
       emit('route:change', route);
@@ -232,14 +251,22 @@ export function createStore(wsHook) {
       return res;
     };
     window.addEventListener('popstate', checkRoute);
+    window.addEventListener('hashchange', checkRoute);
     setInterval(checkRoute, 500);
   }
 
   installRouteWatcher();
-  if (wsHook) wsHook.subscribe(onWs);
 
   return {
     on,
+    start() {
+      if (started) return;
+      started = true;
+      if (wsHook) wsHook.subscribe(onWs);
+    },
+    getThreadSnapshot(threadId) {
+      return lastSnapshotByThread.get(threadId) || null;
+    },
     getRoute: () => route,
     getRpcSocketCount: () => (wsHook ? wsHook.listRpcSockets().length : 0),
     getEnvironment(socketId) {
@@ -323,8 +350,13 @@ export function createStore(wsHook) {
       const envId = env?.environmentId || route.environmentId;
       if (!envId) return;
       const target = `/${encodeURIComponent(envId)}/${encodeURIComponent(threadRecord.id)}`;
-      history.pushState(null, '', target);
-      window.dispatchEvent(new PopStateEvent('popstate'));
+      if (typeof window !== 'undefined' && window.desktopBridge !== undefined) {
+        location.hash = `#${target}`;
+        checkRoute();
+      } else {
+        history.pushState(null, '', target);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }
     },
   };
 }

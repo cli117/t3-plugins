@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { decodeShellEnvelope, decodeThreadEnvelope } from '../ext/core/compact.js';
-import { parseRoute } from '../ext/core/store.js';
+import { getRoutePath, parseRoute } from '../ext/core/store.js';
 import { classifySettledThread } from '../ext/plugins/settled-core.js';
 import { createTpsTracker, estimateTokens } from '../ext/plugins/tps-core.js';
 import { injectIntoIndexHtml } from '../sync.mjs';
@@ -64,11 +64,14 @@ test('decodeThreadEnvelope resolves projection idTable', () => {
   assert.equal(env.projection.messages[0].runId, 'run-1');
 });
 
-test('parseRoute extracts threadId across T3 route patterns', () => {
+test('parseRoute extracts threadId across T3 route patterns and desktop hash history', () => {
   assert.deepEqual(parseRoute('/env1/th1'), { kind: 'thread', environmentId: 'env1', threadId: 'th1' });
-  assert.deepEqual(parseRoute('/threads/env1/th2'), { kind: 'thread', environmentId: 'env1', threadId: 'th2' });
+  assert.deepEqual(parseRoute('/threads/env1/th2?tab=diff'), { kind: 'thread', environmentId: 'env1', threadId: 'th2' });
   assert.deepEqual(parseRoute('/linked/via/env2/th3'), { kind: 'thread', environmentId: 'env2', threadId: 'th3' });
   assert.equal(parseRoute('/settings/archived').kind, 'settings');
+  assert.equal(getRoutePath({ pathname: '/', hash: '#/env1/th9?foo=1#sec' }, true), '/env1/th9?foo=1');
+  assert.equal(getRoutePath({ pathname: '/', hash: '' }, true), '/');
+  assert.equal(getRoutePath({ pathname: '/env1/th9', hash: '' }, false), '/env1/th9');
 });
 
 test('tpsTracker computes TTFT, excludes tool pause, avoids mirror double count, and calibrates on exact usage', () => {
@@ -152,7 +155,7 @@ test('tpsTracker computes TTFT, excludes tool pause, avoids mirror double count,
       startedAt: iso(0),
       completedAt: iso(8000),
       model: 'gpt-5',
-      turnTokenUsage: { usageStatus: 'complete', inputTokens: 800, cachedInputTokens: 200, outputTokens: 100 },
+      turnTokenUsage: { usageStatus: 'complete', inputTokens: 1000, cachedInputTokens: 200, outputTokens: 100 },
     },
   });
 

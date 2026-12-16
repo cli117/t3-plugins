@@ -51,6 +51,7 @@ function boot() {
   }
 
   for (const def of BUILTIN_PLUGINS) syncPlugin(def);
+  store.start();
 
   config.subscribe((pluginId) => {
     if (pluginId === '__ui__') return;
