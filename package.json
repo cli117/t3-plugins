@@ -5,6 +5,9 @@
   "type": "module",
   "description": "Personal frontend plugin suite for T3 Code Desktop using its built-in Custom Frontend directory.",
   "scripts": {
+    "install:mac": "node sync.mjs --install",
+    "install:mac:lite": "node sync.mjs --install --no-helper",
+    "uninstall:mac": "node sync.mjs --uninstall",
     "sync": "node sync.mjs",
     "sync:force": "node sync.mjs --force",
     "status": "node sync.mjs --status",

@@ -255,7 +255,17 @@ const STYLES = `
 .btn.primary { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
 .btn.danger { background: rgba(248, 113, 113, 0.14); border-color: var(--danger); color: var(--danger); }
 .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.select-sm {
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  border-radius: 7px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 11.5px;
+  max-width: 140px;
+}
 .badge {
   display: inline-flex;
   align-items: center;

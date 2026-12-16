@@ -40,6 +40,7 @@ export function createStore(wsHook) {
   const lastSnapshotByThread = new Map(); // threadId -> { projection, at }
   const hydratedShellSockets = new Set();
   const shellHydrateState = new Map(); // socketId -> { inflight, attempts, nextRetryAt }
+  const envFetchedSockets = new Set();
   const hydratedThreads = new Set(); // `${socketId}:${threadId}`
   const threadHydrateState = new Map(); // `${socketId}:${threadId}` -> { inflight, attempts, nextRetryAt }
   const MAX_HYDRATE_ATTEMPTS = 2;
@@ -91,9 +92,21 @@ export function createStore(wsHook) {
     const env = decodeShellEnvelope(value);
     if (!env || typeof env !== 'object') return;
     if (env.kind === 'snapshot' && env.snapshot) {
+      const snap = env.snapshot;
+      // Enrichment snapshots only update repository identity for projects (threads is always []).
+      if (Array.isArray(env.resolvedRepositoryIdentityRoots)) {
+        if (Array.isArray(snap.projects)) {
+          for (const p of snap.projects) {
+            if (p && typeof p.id === 'string') {
+              projectsByKey.set(`${socketId}:${p.id}`, { ...p, __socketId: socketId });
+            }
+          }
+          emit('shell:change', { socketId });
+        }
+        return;
+      }
       if (req) req.sawSnapshot = true;
       hydratedShellSockets.add(socketId);
-      const snap = env.snapshot;
       for (const k of [...projectsByKey.keys()]) {
         if (k.startsWith(`${socketId}:`)) projectsByKey.delete(k);
       }
@@ -168,7 +181,7 @@ export function createStore(wsHook) {
         socketId,
         'orchestration.subscribeShell',
         { omitIdleSubagents: true, compactShell: true, compactIds: true },
-        (v) => v && typeof v === 'object' && v.kind === 'snapshot',
+        (v) => v && typeof v === 'object' && v.kind === 'snapshot' && !Array.isArray(v.resolvedRepositoryIdentityRoots),
       )
       .then((snapEnv) => {
         shellHydrateState.delete(socketId);
@@ -263,6 +276,7 @@ export function createStore(wsHook) {
       olderSettledBySocket.delete(item.socketId);
       hydratedShellSockets.delete(item.socketId);
       shellHydrateState.delete(item.socketId);
+      envFetchedSockets.delete(item.socketId);
       for (const k of [...hydratedThreads]) {
         if (k.startsWith(`${item.socketId}:`)) hydratedThreads.delete(k);
       }
@@ -309,6 +323,8 @@ export function createStore(wsHook) {
           reqMap.set(key, { kind: 'olderSettled' });
         } else if (msg.tag === 'server.getConfig') {
           reqMap.set(key, { kind: 'serverConfig' });
+        } else if (msg.tag === 'server.getSettings') {
+          reqMap.set(key, { kind: 'serverSettings' });
         }
       } else if (msg._tag === 'Interrupt' && msg.requestId !== undefined) {
         const reqMap = requestsBySocket.get(socketId);
@@ -336,16 +352,45 @@ export function createStore(wsHook) {
           if (req.kind === 'olderSettled') {
             handleOlderSettledResult(socketId, msg.exit.value);
           } else if (req.kind === 'serverConfig') {
-            const envInfo = msg.exit.value?.environment;
-            if (envInfo?.environmentId) {
-              envBySocket.set(socketId, {
-                environmentId: envInfo.environmentId,
-                label: envInfo.label || envInfo.environmentId,
-              });
-            }
+            applyEnvInfo(socketId, msg.exit.value?.environment, msg.exit.value?.settings?.environmentName);
+          } else if (req.kind === 'serverSettings') {
+            applyEnvInfo(socketId, null, msg.exit.value?.environmentName);
           }
         }
       }
+    }
+  }
+
+  function applyEnvInfo(socketId, envInfo, customName) {
+    const cleanName = typeof customName === 'string' && customName.trim() ? customName.trim() : null;
+    const prev = envBySocket.get(socketId);
+    const environmentId = envInfo?.environmentId || prev?.environmentId || null;
+    const baseLabel = envInfo?.label || prev?.baseLabel || null;
+    const nextCustom = cleanName || prev?.customName || null;
+    const label = nextCustom || baseLabel || environmentId;
+    if (!label) return;
+    if (prev && prev.label === label && prev.environmentId === environmentId && prev.customName === nextCustom) return;
+    envBySocket.set(socketId, { environmentId, baseLabel, customName: nextCustom, label });
+    emit('shell:change', { socketId });
+  }
+
+  async function ensureEnvInfo(socketId) {
+    if (!wsHook || envFetchedSockets.has(socketId)) return;
+    const cur = envBySocket.get(socketId);
+    if (cur?.customName && cur?.environmentId) {
+      envFetchedSockets.add(socketId);
+      return;
+    }
+    envFetchedSockets.add(socketId);
+    try {
+      const cfg = await wsHook.rpcCall(socketId, 'server.getConfig', {}, { timeoutMs: 5000 });
+      applyEnvInfo(socketId, cfg?.environment, cfg?.settings?.environmentName);
+    } catch {}
+    if (!envBySocket.get(socketId)?.customName) {
+      try {
+        const settings = await wsHook.rpcCall(socketId, 'server.getSettings', {}, { timeoutMs: 5000 });
+        applyEnvInfo(socketId, null, settings?.environmentName);
+      } catch {}
     }
   }
 
@@ -392,6 +437,24 @@ export function createStore(wsHook) {
     getEnvironment(socketId) {
       return envBySocket.get(socketId) || null;
     },
+    listEnvironments() {
+      const sockets = wsHook ? wsHook.listRpcSockets() : [];
+      return sockets.map(({ id }) => {
+        const info = envBySocket.get(id);
+        return {
+          socketId: id,
+          environmentId: info?.environmentId || null,
+          label: info?.label || `环境 ${id}`,
+        };
+      });
+    },
+    getOlderSettledCount() {
+      let total = 0;
+      for (const info of olderSettledBySocket.values()) {
+        if (!info.loadedAll && typeof info.count === 'number' && info.count > 0) total += info.count;
+      }
+      return total;
+    },
     getProjectName(socketId, projectId) {
       if (!projectId) return '';
       return projectsByKey.get(`${socketId}:${projectId}`)?.title || '';
@@ -417,7 +480,9 @@ export function createStore(wsHook) {
     async ensureShellHydrated() {
       if (!wsHook) return;
       const sockets = wsHook.listRpcSockets();
-      await Promise.all(sockets.map(({ id }) => hydrateShell(id, { force: true })));
+      await Promise.all(
+        sockets.flatMap(({ id }) => [hydrateShell(id, { force: true }), ensureEnvInfo(id)]),
+      );
     },
     async loadOlderSettled({ maxPages = 10, pageSize = 50 } = {}) {
       if (!wsHook) return { loaded: 0, errors: [] };

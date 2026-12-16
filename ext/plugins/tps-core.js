@@ -22,6 +22,64 @@ const MIN_LIVE_CHUNKS = 2;
 const EMA_ALPHA = 0.28;
 const EMA_INTERVAL_MS = 400;
 const MAX_HISTORY_PER_THREAD = 10;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function extractNativeConvId(ref) {
+  if (!ref || ref.driver !== 'antigravity' || typeof ref.nativeId !== 'string') return null;
+  const base = ref.nativeId.split(':')[0];
+  return UUID_RE.test(base) ? base : null;
+}
+
+function aggregateNativeSteps(steps, turn) {
+  if (!Array.isArray(steps) || steps.length === 0 || !turn || turn.startedAtMs === null) return null;
+  const minMs = turn.startedAtMs - 1500;
+  const maxMs = turn.completedAtMs !== null ? turn.completedAtMs + 1000 : Infinity;
+  let outputTokens = 0;
+  let thinkingTokens = 0;
+  let responseTokens = 0;
+  let streamingSec = 0;
+  let totalTtftSec = 0;
+  let stepCount = 0;
+  let first = null;
+  let last = null;
+  for (const s of steps) {
+    if (!s || !(s.outputTokens > 0) || typeof s.streamingSec !== 'number' || s.streamingSec <= 0.05) continue;
+    const startTs = s.createdAtMs ?? s.completedAtMs;
+    if (startTs !== null && startTs !== undefined && (startTs < minMs || startTs > maxMs)) continue;
+    if (!first) first = s;
+    last = s;
+    stepCount++;
+    outputTokens += s.outputTokens;
+    thinkingTokens += s.thinkingTokens || 0;
+    responseTokens += s.responseTokens || 0;
+    streamingSec += s.streamingSec;
+    if (typeof s.ttftSec === 'number' && s.ttftSec >= 0) totalTtftSec += s.ttftSec;
+  }
+  if (stepCount === 0 || streamingSec <= 0.05) return null;
+  const streamingTps = outputTokens / streamingSec;
+  const overallDenom = totalTtftSec + streamingSec;
+  const overallTps = overallDenom > 0.05 ? outputTokens / overallDenom : streamingTps;
+  const latestStreamingTps = last.outputTokens / last.streamingSec;
+  const latestOverallDenom = (last.ttftSec ?? 0) + last.streamingSec;
+  const latestOverallTps = latestOverallDenom > 0.05 ? last.outputTokens / latestOverallDenom : latestStreamingTps;
+  return {
+    stepCount,
+    outputTokens,
+    thinkingTokens,
+    responseTokens,
+    streamingSec,
+    totalTtftSec,
+    firstTtftSec: typeof first.ttftSec === 'number' ? first.ttftSec : null,
+    streamingTps,
+    overallTps,
+    latestStreamingTps,
+    latestOverallTps,
+    latestOutputTokens: last.outputTokens,
+    latestThinkingTokens: last.thinkingTokens || 0,
+    latestTtftSec: typeof last.ttftSec === 'number' ? last.ttftSec : null,
+    latestStreamingSec: last.streamingSec,
+  };
+}
 
 export function parseIsoMs(value, fallback = null) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -128,7 +186,7 @@ export function computeToolWaitMs(toolIntervals, clampStart, clampEnd) {
   return total + (curE - curS);
 }
 
-export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming') {
+export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming', native = null) {
   if (!turn) return null;
   const endMs = turn.completedAtMs ?? nowMs;
   const wallMs = turn.startedAtMs !== null ? Math.max(0, endMs - turn.startedAtMs) : 0;
@@ -157,7 +215,11 @@ export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming') {
   let overallTps = null;
   let estimated = true;
 
-  if (hasExact && activeGenSec >= 0.1) {
+  if (native) {
+    streamingTps = native.streamingTps;
+    overallTps = native.overallTps;
+    estimated = false;
+  } else if (hasExact && activeGenSec >= 0.1) {
     overallTps = turn.outputTokens / activeGenSec;
     if (ttftSec !== null && activeGenSec > ttftSec + 0.2) {
       streamingTps = turn.outputTokens / (activeGenSec - ttftSec);
@@ -188,21 +250,35 @@ export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming') {
       ? Math.min(100, (turn.usedTokens / turn.maxTokens) * 100)
       : null;
 
+  const effectiveTtftSec = native && native.firstTtftSec !== null ? native.firstTtftSec : ttftSec;
+
   return {
     tps: primaryTps,
     streamingTps,
     overallTps,
     estimated,
     observedLive: turn.observedLive,
+    hasFirstOutput: turn.firstTokenAtMs !== null || turn.estimatedTokens > 0 || Boolean(native),
     phase: turn.phase,
     status: turn.status,
-    ttftSec,
-    streamingSec: hasExact ? (ttftSec !== null && activeGenSec > ttftSec + 0.2 ? activeGenSec - ttftSec : activeGenSec) : liveStreamSec,
+    ttftSec: effectiveTtftSec,
+    streamingSec: native
+      ? native.streamingSec
+      : hasExact
+        ? ttftSec !== null && activeGenSec > ttftSec + 0.2
+          ? activeGenSec - ttftSec
+          : activeGenSec
+        : liveStreamSec,
     activeGenSec,
     toolWaitSec,
     wallSec,
-    outputTokens: hasExact ? turn.outputTokens : Math.round(turn.estimatedTokens),
-    reasoningTokens: turn.reasoningTokens,
+    outputTokens: hasExact ? turn.outputTokens : native ? native.outputTokens : Math.round(turn.estimatedTokens),
+    reasoningTokens: hasExact && turn.reasoningTokens !== null ? turn.reasoningTokens : native ? native.thinkingTokens : turn.reasoningTokens,
+    responseTokens: native ? native.responseTokens : null,
+    nativeStepCount: native ? native.stepCount : 0,
+    latestStepTps: native ? (mode === 'overall' ? native.latestOverallTps : native.latestStreamingTps) : null,
+    latestStepOutputTokens: native ? native.latestOutputTokens : null,
+    latestStepTtftSec: native ? native.latestTtftSec : null,
     inputTokens: turn.inputTokens,
     cachedInputTokens: turn.cachedInputTokens,
     usedTokens: turn.usedTokens,
@@ -231,6 +307,8 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         provider: null,
         latestRunStartMs: null,
         contextUsage: null,
+        nativeConversationId: null,
+        nativeSteps: [],
         toolsByTurnId: new Map(), // providerTurnId -> Map<itemId, { startMs, endMs }>
       };
       threads.set(threadId, st);
@@ -422,6 +500,8 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
       }
       if (Array.isArray(projection?.providerThreads)) {
         for (const pt of projection.providerThreads) {
+          const convId = extractNativeConvId(pt?.nativeThreadRef);
+          if (convId) st.nativeConversationId = convId;
           if (pt?.contextUsage && typeof pt.contextUsage.usedTokens === 'number') {
             st.contextUsage = {
               usedTokens: pt.contextUsage.usedTokens,
@@ -434,6 +514,8 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         const sorted = [...projection.providerTurns].sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
         for (const pt of sorted) {
           if (!pt?.id) continue;
+          const convId = extractNativeConvId(pt.nativeTurnRef);
+          if (convId) st.nativeConversationId = convId;
           const startedAtMs = parseIsoMs(pt.startedAt, null);
           const completedAtMs = parseIsoMs(pt.completedAt, null);
           const isTerminal = TERMINAL_ITEM_STATUSES.has(pt.status || 'completed');
@@ -562,6 +644,8 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
       if (event.providerInstanceId) st.provider = event.providerInstanceId;
 
       if (event.type === 'provider-thread.created' || event.type === 'provider-thread.updated') {
+        const convId = extractNativeConvId(payload.nativeThreadRef);
+        if (convId) st.nativeConversationId = convId;
         if (payload.contextUsage && typeof payload.contextUsage.usedTokens === 'number') {
           st.contextUsage = {
             usedTokens: payload.contextUsage.usedTokens,
@@ -594,6 +678,8 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
       }
 
       if (event.type === 'provider-turn.created' || event.type === 'provider-turn.updated') {
+        const convId = extractNativeConvId(payload.nativeTurnRef);
+        if (convId) st.nativeConversationId = convId;
         if (payload.model) st.model = payload.model;
         const ptId = payload.id;
         if (!ptId) return;
@@ -706,17 +792,40 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
       }
     },
 
-    getView(threadId, { nowMs = Date.now(), mode = 'streaming' } = {}) {
+    setNativeSteps(threadId, steps) {
+      if (!Array.isArray(steps)) return;
+      const st = getState(threadId);
+      st.nativeSteps = steps;
+    },
+
+    getHelperTarget(threadId) {
+      const st = threads.get(threadId);
+      if (!st || !st.nativeConversationId) return null;
+      const starts = [];
+      if (st.active?.startedAtMs != null) starts.push(st.active.startedAtMs);
+      for (const h of st.history) {
+        if (h.startedAtMs != null) starts.push(h.startedAtMs);
+      }
+      const sinceMs = starts.length > 0 ? Math.min(...starts) : Date.now() - 3600000;
+      return {
+        nativeConversationId: st.nativeConversationId,
+        sinceMs,
+        isRunning: Boolean(st.active && st.active.phase !== 'done'),
+      };
+    },
+
+    getView(threadId, { nowMs = Date.now(), mode = 'streaming', useNative = true } = {}) {
       const st = threads.get(threadId);
       if (!st) return { current: null, history: [], display: null };
       const withCtx = (turn) =>
         turn && turn.usedTokens === null && st.contextUsage
           ? { ...turn, usedTokens: st.contextUsage.usedTokens, maxTokens: st.contextUsage.maxTokens }
           : turn;
-      const current = computeMetrics(withCtx(st.active), nowMs, mode);
+      const curNative = useNative ? aggregateNativeSteps(st.nativeSteps, st.active) : null;
+      const current = computeMetrics(withCtx(st.active), nowMs, mode, curNative);
       const history = st.history.map((h) => ({
         id: h.id,
-        ...computeMetrics(h, nowMs, mode),
+        ...computeMetrics(h, nowMs, mode, useNative ? aggregateNativeSteps(st.nativeSteps, h) : null),
       }));
 
       let display = null;

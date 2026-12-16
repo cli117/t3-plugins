@@ -58,7 +58,9 @@ export const settledCleanerPlugin = {
   mount({ store, ui, getSettings }) {
     let settings = getSettings();
     let activeTab = 'matched'; // 'matched' | 'expired' | 'trivial' | 'all'
+    let envFilter = 'all'; // 'all' | String(socketId)
     const selected = new Set();
+    let loading = false;
     let busy = false;
     let confirmPending = false;
     let statusText = '';
@@ -71,6 +73,7 @@ export const settledCleanerPlugin = {
         .listSettledThreads()
         .map((thread) => ({
           thread,
+          envLabel: store.getEnvironment(thread.__socketId)?.label || '',
           project: store.getProjectName(thread.__socketId, thread.projectId),
           info: classifySettledThread(thread, settings, { currentThreadId }),
         }))
@@ -86,16 +89,24 @@ export const settledCleanerPlugin = {
 
     function renderModal(container) {
       modalEl = container;
+      const envs = store.listEnvironments();
+      if (envFilter !== 'all' && !envs.some((e) => String(e.socketId) === envFilter)) {
+        envFilter = 'all';
+      }
+      const multiEnv = envs.length > 1;
       const allRows = getRows();
-      const visible = filterRows(allRows);
+      const scopedRows =
+        envFilter === 'all' ? allRows : allRows.filter((r) => String(r.thread.__socketId) === envFilter);
+      const visible = filterRows(scopedRows);
       const validKeys = new Set(allRows.filter((r) => !r.info.protected).map((r) => r.thread.__key));
       for (const k of [...selected]) {
         if (!validKeys.has(k)) selected.delete(k);
       }
 
-      const matchedCount = allRows.filter((r) => !r.info.protected && r.info.reasons.length > 0).length;
-      const expiredCount = allRows.filter((r) => !r.info.protected && r.info.isExpired).length;
-      const trivialCount = allRows.filter((r) => !r.info.protected && r.info.isTrivial).length;
+      const matchedCount = scopedRows.filter((r) => !r.info.protected && r.info.reasons.length > 0).length;
+      const expiredCount = scopedRows.filter((r) => !r.info.protected && r.info.isExpired).length;
+      const trivialCount = scopedRows.filter((r) => !r.info.protected && r.info.isTrivial).length;
+      const olderCount = store.getOlderSettledCount();
 
       container.innerHTML = '';
       const modal = document.createElement('div');
@@ -105,7 +116,8 @@ export const settledCleanerPlugin = {
       head.className = 'modal-head';
       head.innerHTML = `<h3 class="modal-title">Settled 批量归档</h3><div class="row"><button class="btn" data-load>加载更早</button><button class="btn" data-cfg>规则</button><button class="btn" data-close>关闭</button></div>`;
       const loadBtn = head.querySelector('[data-load]');
-      loadBtn.disabled = busy;
+      loadBtn.textContent = olderCount > 0 ? `加载更早 (${olderCount})` : '加载更早';
+      loadBtn.disabled = busy || loading;
       loadBtn.addEventListener('click', async () => {
         busy = true;
         confirmPending = false;
@@ -138,7 +150,7 @@ export const settledCleanerPlugin = {
         ['matched', `命中 (${matchedCount})`],
         ['expired', `超期 (${expiredCount})`],
         ['trivial', `测试/极短 (${trivialCount})`],
-        ['all', `全部 (${allRows.length})`],
+        ['all', `全部 (${scopedRows.length})`],
       ]) {
         const t = document.createElement('button');
         t.className = `tab ${activeTab === id ? 'active' : ''}`;
@@ -153,6 +165,28 @@ export const settledCleanerPlugin = {
 
       const selBtns = document.createElement('div');
       selBtns.className = 'row';
+      if (multiEnv) {
+        const envSel = document.createElement('select');
+        envSel.className = 'select-sm';
+        envSel.title = '按环境筛选';
+        const allOpt = document.createElement('option');
+        allOpt.value = 'all';
+        allOpt.textContent = '全部环境';
+        envSel.appendChild(allOpt);
+        for (const env of envs) {
+          const opt = document.createElement('option');
+          opt.value = String(env.socketId);
+          opt.textContent = env.label;
+          envSel.appendChild(opt);
+        }
+        envSel.value = envFilter;
+        envSel.addEventListener('change', () => {
+          envFilter = envSel.value;
+          confirmPending = false;
+          renderModal(container);
+        });
+        selBtns.appendChild(envSel);
+      }
       const selectAllBtn = document.createElement('button');
       selectAllBtn.className = 'btn';
       selectAllBtn.textContent = '全选当前';
@@ -182,9 +216,12 @@ export const settledCleanerPlugin = {
       if (visible.length === 0) {
         const empty = document.createElement('div');
         empty.className = 'empty';
-        empty.textContent =
-          allRows.length === 0
-            ? '当前未加载到 Settled 会话（可点击右上角「加载更早」）'
+        empty.textContent = loading && allRows.length === 0
+          ? '正在加载 Settled 会话…'
+          : scopedRows.length === 0
+            ? olderCount > 0
+              ? `当前窗口未加载到 Settled 会话（还有 ${olderCount} 条更早，可点击右上角「加载更早」）`
+              : '当前未加载到 Settled 会话（可点击右上角「加载更早」）'
             : '当前筛选下没有匹配的会话';
         list.appendChild(empty);
       } else {
@@ -217,6 +254,12 @@ export const settledCleanerPlugin = {
 
           const sub = document.createElement('div');
           sub.className = 'thread-sub';
+          if (multiEnv && row.envLabel) {
+            const eb = document.createElement('span');
+            eb.className = 'badge accent';
+            eb.textContent = row.envLabel;
+            sub.appendChild(eb);
+          }
           const bits = [];
           if (row.project) bits.push(row.project);
           bits.push(fmtAge(row.info.ageDays));
@@ -323,10 +366,14 @@ export const settledCleanerPlugin = {
       statusText = '';
       statusKind = '';
       confirmPending = false;
+      loading = true;
       ui.openModal('settled-cleaner', renderModal, () => {
         modalEl = null;
       });
-      void store.ensureShellHydrated();
+      void store.ensureShellHydrated().finally(() => {
+        loading = false;
+        if (modalEl && !busy) renderModal(modalEl);
+      });
     }
 
     const unsub = store.on('shell:change', () => {

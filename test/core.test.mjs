@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import vm from 'node:vm';
 import { decodeShellEnvelope, decodeThreadEnvelope } from '../ext/core/compact.js';
 import { createStore, getRoutePath, parseRoute } from '../ext/core/store.js';
 import { classifySettledThread } from '../ext/plugins/settled-core.js';
 import { createTpsTracker, estimateTokens } from '../ext/plugins/tps-core.js';
+import { createHelperServer, isAllowedOrigin, parseGenMetadata, parseStepTimestamps } from '../helper.mjs';
 import { injectIntoIndexHtml } from '../sync.mjs';
 
 test('injectIntoIndexHtml inserts before first module script and stays idempotent', () => {
@@ -509,5 +513,176 @@ test('store.hydrateThread backs off after failure and skips once hydrated', asyn
     globalThis.history = prevHistory;
     globalThis.location = prevLocation;
     globalThis.setInterval = prevSetInterval;
+  }
+});
+
+test('store preserves threads on enrichment-only shell snapshot and hydrates real snapshot', async () => {
+  const prevWindow = globalThis.window;
+  const prevHistory = globalThis.history;
+  const prevLocation = globalThis.location;
+  const prevSetInterval = globalThis.setInterval;
+  let listener = null;
+  let shellHydrateCalls = 0;
+  globalThis.location = { pathname: '/', hash: '' };
+  globalThis.history = { pushState() {}, replaceState() {} };
+  globalThis.window = { addEventListener() {} };
+  globalThis.setInterval = () => 0;
+  try {
+    const store = createStore({
+      subscribe(fn) { listener = fn; },
+      listRpcSockets() { return [{ id: 1, url: 'ws://127.0.0.1/ws' }]; },
+      rpcCall(_sid, tag) {
+        if (tag === 'server.getConfig') return Promise.resolve({ environment: { environmentId: 'env-1', label: 'Mac' } });
+        if (tag === 'server.getSettings') return Promise.resolve({ environmentName: '公司 Mac' });
+        return Promise.resolve({});
+      },
+      rpcFirstChunk(_sid, tag, _payload, match) {
+        assert.equal(tag, 'orchestration.subscribeShell');
+        shellHydrateCalls += 1;
+        const enrichment = { kind: 'snapshot', resolvedRepositoryIdentityRoots: ['/repo'], snapshot: { projects: [{ id: 'p1', title: 'P1' }], threads: [] } };
+        assert.equal(Boolean(match(enrichment)), false);
+        const full = {
+          kind: 'snapshot',
+          snapshot: {
+            projects: [{ id: 'p1', title: 'P1' }],
+            threads: [{ id: 't-s', projectId: 'p1', settledOverride: 'settled', settledAt: '2026-12-01T00:00:00.000Z', archivedAt: null, deletedAt: null }],
+          },
+        };
+        assert.equal(Boolean(match(full)), true);
+        return Promise.resolve(full);
+      },
+    });
+    store.start();
+    listener({ kind: 'out', socketId: 1, at: 1, msg: { _tag: 'Request', id: 1, tag: 'orchestration.subscribeShell', payload: { afterSequence: 10 } } });
+    // Enrichment snapshot with threads: [] must NOT mark shell hydrated.
+    listener({
+      kind: 'in',
+      socketId: 1,
+      at: 2,
+      msg: { _tag: 'Chunk', requestId: 1, values: [{ kind: 'snapshot', resolvedRepositoryIdentityRoots: ['/repo'], snapshot: { projects: [{ id: 'p1', title: 'Old' }], threads: [] } }] },
+    });
+    assert.equal(store.listSettledThreads().length, 0);
+    await store.ensureShellHydrated();
+    assert.equal(shellHydrateCalls, 1);
+    assert.equal(store.listSettledThreads().length, 1);
+    assert.equal(store.getEnvironment(1)?.label, '公司 Mac');
+
+    // A later enrichment snapshot must NOT wipe hydrated threads.
+    listener({
+      kind: 'in',
+      socketId: 1,
+      at: 3,
+      msg: { _tag: 'Chunk', requestId: 1, values: [{ kind: 'snapshot', resolvedRepositoryIdentityRoots: ['/repo'], snapshot: { projects: [{ id: 'p1', title: 'Updated' }], threads: [] } }] },
+    });
+    assert.equal(store.listSettledThreads().length, 1);
+    assert.equal(store.getProjectName(1, 'p1'), 'Updated');
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.history = prevHistory;
+    globalThis.location = prevLocation;
+    globalThis.setInterval = prevSetInterval;
+  }
+});
+
+test('tpsTracker aggregates Antigravity native sub-steps bounded per turn and honors useNative', () => {
+  const tracker = createTpsTracker();
+  const t0 = Date.parse('2026-12-16T12:00:00.000Z');
+  const iso = (s) => new Date(t0 + s * 1000).toISOString();
+  const convId = '11111111-2222-3333-4444-555555555555';
+
+  tracker.onSnapshot('th-ag', {
+    providerThreads: [{ nativeThreadRef: { driver: 'antigravity', nativeId: convId } }],
+    providerTurns: [
+      { id: 'pt-1', ordinal: 1, status: 'completed', startedAt: iso(0), completedAt: iso(20), turnTokenUsage: { usageStatus: 'complete', outputTokens: 1000 } },
+      { id: 'pt-2', ordinal: 2, status: 'running', startedAt: iso(30) },
+    ],
+  });
+  assert.equal(tracker.getHelperTarget('th-ag')?.nativeConversationId, convId);
+  assert.equal(tracker.getHelperTarget('th-ag')?.isRunning, true);
+
+  tracker.setNativeSteps('th-ag', [
+    { idx: 1, outputTokens: 1000, thinkingTokens: 600, responseTokens: 400, ttftSec: 5, streamingSec: 5, createdAtMs: t0 + 1000, completedAtMs: t0 + 11000 },
+    { idx: 2, outputTokens: 1000, thinkingTokens: 700, responseTokens: 300, ttftSec: 4, streamingSec: 4, createdAtMs: t0 + 31000, completedAtMs: t0 + 39000 },
+    { idx: 3, outputTokens: 500, thinkingTokens: 200, responseTokens: 300, ttftSec: 2, streamingSec: 2, createdAtMs: t0 + 40000, completedAtMs: t0 + 44000 },
+  ]);
+  const v = tracker.getView('th-ag', { nowMs: t0 + 50000, mode: 'streaming' });
+  assert.equal(v.current.nativeStepCount, 2);
+  assert.equal(v.current.estimated, false);
+  assert.equal(v.current.ttftSec, 4);
+  assert.equal(Math.round(v.current.streamingTps), 250);
+  assert.equal(Math.round(v.current.overallTps), 125);
+  assert.equal(Math.round(v.current.latestStepTps), 250);
+  assert.equal(v.current.reasoningTokens, 900);
+  assert.equal(v.history[0].nativeStepCount, 1);
+  assert.equal(Math.round(v.history[0].streamingTps), 200);
+
+  const fallback = tracker.getView('th-ag', { nowMs: t0 + 50000, mode: 'streaming', useNative: false });
+  assert.equal(fallback.current.nativeStepCount, 0);
+  assert.equal(fallback.current.tps, null);
+});
+
+test('helper parses gen_metadata protobuf and serves authenticated read-only steps', async () => {
+  const varint = (n) => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) { out.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n; }
+    out.push(Number(v));
+    return Buffer.from(out);
+  };
+  const fieldV = (fn, n) => Buffer.concat([varint((fn << 3) | 0), varint(n)]);
+  const fieldB = (fn, buf) => Buffer.concat([varint((fn << 3) | 2), varint(buf.length), buf]);
+
+  const usage = Buffer.concat([fieldV(2, 100), fieldV(3, 500), fieldV(5, 9000), fieldV(9, 300), fieldV(10, 200)]);
+  const retryUsage = Buffer.concat([fieldV(2, 110), fieldV(3, 600), fieldV(5, 9100), fieldV(9, 350), fieldV(10, 250)]);
+  const retry = fieldB(2, retryUsage);
+  const ttft = Buffer.concat([fieldV(1, 5), fieldV(2, 250000000)]);
+  const stream = Buffer.concat([fieldV(1, 3), fieldV(2, 0)]);
+  const cm = Buffer.concat([fieldB(4, usage), fieldB(11, ttft), fieldB(12, stream), fieldB(17, retry)]);
+  const top = Buffer.concat([fieldB(1, cm), fieldB(2, Buffer.concat([varint(10), varint(11)]))]);
+
+  const parsed = parseGenMetadata(top);
+  assert.deepEqual(parsed.stepIndices, [10, 11]);
+  assert.equal(parsed.outputTokens, 600);
+  assert.equal(parsed.thinkingTokens, 350);
+  assert.equal(parsed.responseTokens, 250);
+  assert.equal(parsed.ttftSec, 5.25);
+  assert.equal(parsed.streamingSec, 3);
+
+  const stepMeta = Buffer.concat([
+    fieldB(1, fieldV(1, 1797422000)),
+    fieldB(8, fieldV(1, 1797422008)),
+  ]);
+  assert.deepEqual(parseStepTimestamps(stepMeta), { createdAtMs: 1797422000000, completedAtMs: 1797422008000 });
+  assert.equal(isAllowedOrigin('t3code://app'), true);
+  assert.equal(isAllowedOrigin('https://evil.example'), false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't3-helper-test-'));
+  const convId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const convDir = path.join(tmp, 'userdata', 'providers', 'antigravity', 'acct', 'antigravity-acp', 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const db = new DatabaseSync(path.join(convDir, `${convId}.db`));
+  db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
+  db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, top);
+  db.prepare('INSERT INTO steps (idx, metadata) VALUES (?, ?)').run(10, stepMeta);
+  db.close();
+
+  const srv = createHelperServer({ t3Home: tmp, token: 'test-token-123' });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    assert.equal((await fetch(`${base}/v1/health`)).status, 401);
+    assert.equal((await fetch(`${base}/v1/health`, { headers: { origin: 'https://evil.example', 'x-t3-plugins-token': 'test-token-123' } })).status, 403);
+    assert.equal((await fetch(`${base}/v1/antigravity/steps?id=../etc`, { headers: { 'x-t3-plugins-token': 'test-token-123' } })).status, 400);
+    const miss = await (await fetch(`${base}/v1/antigravity/steps?id=00000000-0000-0000-0000-000000000000`, { headers: { 'x-t3-plugins-token': 'test-token-123' } })).json();
+    assert.equal(miss.found, false);
+    const hit = await (await fetch(`${base}/v1/antigravity/steps?id=${convId}`, { headers: { origin: 't3code://app', 'x-t3-plugins-token': 'test-token-123' } })).json();
+    assert.equal(hit.found, true);
+    assert.equal(hit.steps.length, 1);
+    assert.equal(hit.steps[0].outputTokens, 600);
+    assert.equal(hit.steps[0].ttftSec, 5.25);
+  } finally {
+    await new Promise((r) => srv.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

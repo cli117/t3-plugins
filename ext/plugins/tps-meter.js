@@ -52,12 +52,70 @@ export const tpsMeterPlugin = {
       max: 15000,
       step: 500,
     },
+    {
+      key: 'useLocalHelper',
+      label: '本机 Antigravity 子步思考统计（未安装自动回退）',
+      type: 'boolean',
+      default: true,
+    },
   ],
 
   mount({ store, ui, getSettings }) {
     let settings = getSettings();
     let tracker = createTpsTracker({ burstGapMs: settings.burstGapMs });
     let tickTimer = null;
+    let helperInflight = false;
+    let helperDisabledUntil = 0;
+    let lastHelperPollAt = 0;
+    const missingConvUntil = new Map();
+    const fetchedIdleConvs = new Set();
+    let disposed = false;
+
+    async function maybePollHelper({ force = false } = {}) {
+      if (disposed || !settings.useLocalHelper || helperInflight) return;
+      const helper = globalThis.__T3_EXT_META__?.helper;
+      if (!helper?.url || !helper?.token) return;
+      const now = Date.now();
+      if (now < helperDisabledUntil) return;
+      const threadId = currentThreadId();
+      if (!threadId) return;
+      const target = tracker.getHelperTarget(threadId);
+      if (!target) return;
+      if (!force) {
+        if (now < (missingConvUntil.get(target.nativeConversationId) || 0)) return;
+        if (target.isRunning) {
+          if (now - lastHelperPollAt < 2500) return;
+        } else if (fetchedIdleConvs.has(target.nativeConversationId)) {
+          return;
+        }
+      }
+      helperInflight = true;
+      lastHelperPollAt = now;
+      try {
+        const url = `${helper.url}/v1/antigravity/steps?id=${encodeURIComponent(target.nativeConversationId)}&sinceMs=${Math.floor(target.sinceMs)}`;
+        const res = await fetch(url, {
+          headers: { 'X-T3-Plugins-Token': helper.token },
+        });
+        if (!res.ok) {
+          helperDisabledUntil = Date.now() + 60000;
+          return;
+        }
+        const data = await res.json();
+        if (disposed) return;
+        if (data?.found && Array.isArray(data.steps)) {
+          missingConvUntil.delete(target.nativeConversationId);
+          if (!target.isRunning) fetchedIdleConvs.add(target.nativeConversationId);
+          tracker.setNativeSteps(threadId, data.steps);
+          if (threadId === currentThreadId()) render();
+        } else {
+          missingConvUntil.set(target.nativeConversationId, Date.now() + (target.isRunning ? 15000 : 300000));
+        }
+      } catch {
+        helperDisabledUntil = Date.now() + 60000;
+      } finally {
+        helperInflight = false;
+      }
+    }
 
     const btn = document.createElement('button');
     btn.className = 'pill-btn';
@@ -79,21 +137,29 @@ export const tpsMeterPlugin = {
         el.innerHTML = `<div class="empty">请先打开一个会话</div>`;
         return;
       }
-      const { current, history, display } = tracker.getView(threadId, { mode: settings.mode });
+      const { current, history } = tracker.getView(threadId, {
+        mode: settings.mode,
+        useNative: settings.useLocalHelper,
+      });
       if (!current) {
         el.innerHTML = `<div class="empty">等待本会话产生输出…</div>`;
         return;
       }
       const badgeClass = !current.estimated ? 'ok' : current.phase === 'streaming' ? 'accent' : 'warn';
-      const badgeText = !current.estimated
-        ? current.observedLive
-          ? '精确校准'
-          : '历史已校准'
-        : display?.holdingPrev
-          ? '等待中 · 暂显上轮'
-          : current.phase === 'streaming'
-            ? '流式平滑估算'
-            : '估算';
+      const badgeText =
+        current.nativeStepCount > 0
+          ? current.phase === 'done'
+            ? `原生校准 · ${current.nativeStepCount} 步`
+            : `原生子步 · ${current.nativeStepCount} 步`
+          : !current.estimated
+            ? current.observedLive
+              ? '精确校准'
+              : '历史已校准'
+            : current.phase === 'streaming'
+              ? '流式平滑估算'
+              : current.hasFirstOutput
+                ? '思考中 · 等待子步'
+                : '等待输出';
       const header = document.createElement('div');
       header.className = 'between';
       const titleWrap = document.createElement('div');
@@ -124,9 +190,16 @@ export const tpsMeterPlugin = {
         ['含首字速度', fmtTps(current.overallTps, current.estimated)],
         ['首字耗时 (TTFT)', fmtSec(current.ttftSec)],
         [
-          '有效生成 / 工具耗时',
-          `${fmtSec(current.activeGenSec)} / ${fmtSec(current.toolWaitSec)}`,
+          current.nativeStepCount > 0 ? '原生流式 / 工具耗时' : '有效生成 / 工具耗时',
+          `${fmtSec(current.nativeStepCount > 0 ? current.streamingSec : current.activeGenSec)} / ${fmtSec(current.toolWaitSec)}`,
         ],
+        ...(current.nativeStepCount > 0
+          ? [[
+              '最近一步',
+              `${fmtTps(current.latestStepTps, false)} (${fmtInt(current.latestStepOutputTokens)} tok · 首字 ${fmtSec(current.latestStepTtftSec)})`,
+              true,
+            ]]
+          : []),
         ['输出 Token', fmtInt(current.outputTokens)],
         ['思考 Token', fmtInt(current.reasoningTokens)],
         ['输入 / 缓存', `${fmtInt(current.inputTokens)} / ${fmtInt(current.cachedInputTokens)}`],
@@ -137,9 +210,10 @@ export const tpsMeterPlugin = {
           }`,
         ],
       ];
-      for (const [k, v] of items) {
+      for (const [k, v, fullWidth] of items) {
         const kv = document.createElement('div');
         kv.className = 'kv';
+        if (fullWidth) kv.style.gridColumn = '1 / -1';
         kv.innerHTML = `<span class="kv-k"></span><span class="kv-v"></span>`;
         kv.querySelector('.kv-k').textContent = k;
         kv.querySelector('.kv-v').textContent = v;
@@ -180,14 +254,32 @@ export const tpsMeterPlugin = {
         if (ui.isPopoverOpen('tps-meter')) ui.updatePopover('tps-meter', renderPopover);
         return;
       }
-      const { current, display } = tracker.getView(threadId, { mode: settings.mode });
+      const { current, display } = tracker.getView(threadId, {
+        mode: settings.mode,
+        useNative: settings.useLocalHelper,
+      });
       if (!current) {
         dot.className = 'dot';
         label.textContent = '-- tok/s';
         stopTick();
       } else {
         dot.className = `dot ${current.phase === 'done' ? '' : current.phase}`;
-        const parts = [fmtTps(display?.tps ?? null, display?.estimated ?? true, 0)];
+        const parts = [];
+        if (current.tps !== null) {
+          parts.push(fmtTps(current.tps, current.estimated, 0));
+        } else if (current.phase !== 'done') {
+          parts.push(
+            current.phase === 'tool'
+              ? '工具中'
+              : current.hasFirstOutput
+                ? '思考中'
+                : '等待中',
+          );
+        } else if (display?.tps != null) {
+          parts.push(fmtTps(display.tps, display.estimated, 0));
+        } else {
+          parts.push('-- tok/s');
+        }
         if (settings.showTtft && current.ttftSec !== null) {
           parts.push(`TTFT ${fmtSec(current.ttftSec)}`);
         }
@@ -213,6 +305,7 @@ export const tpsMeterPlugin = {
       if (tickTimer !== null) return;
       tickTimer = setInterval(() => {
         if (dirty || ui.isPopoverOpen('tps-meter')) render();
+        void maybePollHelper();
       }, 500);
     }
 
@@ -229,7 +322,10 @@ export const tpsMeterPlugin = {
     const unsubs = [
       store.on('thread:snapshot', ({ threadId, projection, hasMoreHistory, at }) => {
         tracker.onSnapshot(threadId, projection, at, { hasMoreHistory });
-        if (threadId === currentThreadId()) render();
+        if (threadId === currentThreadId()) {
+          render();
+          void maybePollHelper({ force: true });
+        }
       }),
       store.on('thread:delta', ({ threadId, delta, at }) => {
         tracker.onDelta(threadId, delta, at);
@@ -238,11 +334,23 @@ export const tpsMeterPlugin = {
       store.on('thread:event', ({ threadId, event, at }) => {
         tracker.onEvent(threadId, event, at);
         if (threadId === currentThreadId()) {
-          if (event.type === 'provider-turn.updated' || event.type === 'run.updated') render();
-          else scheduleRender();
+          if (event.type === 'provider-turn.updated' || event.type === 'run.updated') {
+            render();
+            if (event.payload?.status === 'completed' || event.payload?.status === 'failed' || event.payload?.status === 'interrupted') {
+              setTimeout(() => void maybePollHelper({ force: true }), 250);
+            }
+          } else {
+            if (event.type === 'turn-item.updated' && event.payload?.status === 'running' && event.payload?.type !== 'reasoning' && event.payload?.type !== 'assistant_message') {
+              setTimeout(() => void maybePollHelper({ force: true }), 200);
+            }
+            scheduleRender();
+          }
         }
       }),
-      store.on('route:change', render),
+      store.on('route:change', () => {
+        render();
+        void maybePollHelper({ force: true });
+      }),
     ];
 
     const initialThreadId = currentThreadId();
@@ -253,15 +361,21 @@ export const tpsMeterPlugin = {
 
     ui.setDockSlot('tps-meter', btn);
     render();
+    void maybePollHelper({ force: true });
 
     return {
       onSettingsChange(next) {
         const gapChanged = next.burstGapMs !== settings.burstGapMs;
         settings = next;
         if (gapChanged) tracker = createTpsTracker({ burstGapMs: settings.burstGapMs });
+        if (settings.useLocalHelper) {
+          helperDisabledUntil = 0;
+          void maybePollHelper({ force: true });
+        }
         render();
       },
       unmount() {
+        disposed = true;
         stopTick();
         for (const fn of unsubs) fn();
         ui.closePopover('tps-meter');

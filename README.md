@@ -9,35 +9,40 @@
 ## 内置插件
 
 1. **实时 TPS 监控（`tps-meter`）**
-   - 通过 T3 统一的 WebSocket 事件计算输出速度，同时支持 **Antigravity、Codex** 等所有接入 T3 的模型。
-   - 生成中按流式增量估算 `~tok/s`（自动暂停并剔除工具调用/等待审批耗时），回合结束收到精确 `outputTokens` 后自动校准为精确 `tok/s`。
-   - 点击胶囊查看流式速度、含首字速度、TTFT、活跃流式耗时、输出/思考/输入/缓存 Token、缓存命中率、上下文占比及最近 10 次回合。
-   - 支持配置计算口径（仅活跃流式 / 含首字）、胶囊展示项及流式停顿分段阈值。
+   - 通过 T3 统一的 WebSocket 事件计算输出速度，同时支持 **Antigravity、Codex** 等所有接入 T3 的模型（包括直连远程环境）。
+   - 未进入连续吐字前明确展示当前阶段（`等待中` / `思考中` / `工具中` + `TTFT`），不再混淆暂显上一轮速度；流式吐字中估算 `~tok/s`，回合结束按精确 `outputTokens` 自动校准。
+   - **可选本机 Antigravity 子步思考统计**（`helper.mjs`，默认随 `--install` 安装）：只读解析本机 `antigravity-acp/conversations/<id>.db` 的 `gen_metadata` 数值字段（`output/thinking/response` Token、`timeToFirstToken`、`streamingDuration`），在思考与调工具阶段按每个子调用实时刷新 TPS；未安装或查看远程环境时自动静默回退到纯前端模式。
+   - 点击胶囊查看流式速度、含首字速度、最近一步速度（原生子步模式下）、TTFT、流式/工具耗时、输出/思考/输入/缓存 Token、缓存命中率、上下文占比及最近 10 次回合。
+   - 支持配置计算口径（仅活跃流式 / 含首字）、胶囊展示项、流式停顿分段阈值与本机子步统计开关。
 2. **Settled 批量归档（`settled-cleaner`）**
-   - 按「超期天数」「标题关键词」「极短条目数」筛选 Settled 会话，支持点击「加载更早」分页拉取历史 Settled。
+   - 入口位于设置弹窗的「Settled 批量归档」卡片内（不占用悬浮条空间）。
+   - 按「超期天数」「标题关键词」「极短条目数」筛选 Settled 会话，支持点击「加载更早」分页拉取历史 Settled；连接多个环境时自动显示所属环境标签并提供按环境筛选。
    - 自动跳过当前会话、运行中、后台任务、等待确认，以及（可开关）置顶与存在未关闭 PR 的会话。
    - 仅执行可逆的 `archive` 归档操作（带二次确认），归档后可在 T3「设置 → 已归档会话」随时恢复。
 
 ## 快速使用（macOS）
 
 ```bash
-# 1. 首次同步官方前端到 ~/.t3/custom-frontend 并注入插件入口
-node sync.mjs
+# 一键安装：同步官方前端、安装自动同步监听、安装并启动本机只读 Antigravity 子步统计服务
+node sync.mjs --install
+```
 
-# 2. 安装后台自动同步（监听 T3 更新与本仓库 ext/ 目录改动，自动热重载）
-node sync.mjs --install-watcher
+如仅需纯前端模式（不安装任何常驻后台进程），可加 `--no-helper`：
+
+```bash
+node sync.mjs --install --no-helper
 ```
 
 然后在 T3 Code 桌面端顶部菜单选择：
 **视图 → 使用自定义前端…**（`View → Use Custom Frontend…`），填入目录：
 `~/.t3/custom-frontend`（需填写绝对路径，如 `/Users/<你的用户名>/.t3/custom-frontend`）。
 
-之后也可以用命令查看状态或切换配置：
+之后无需在重启电脑或 T3 更新后手动重跑脚本（`launchd` 会自动开机自启并在 T3 更新或 `ext/`、`helper.mjs` 改动时自动同步）。常用命令：
 
 ```bash
-node sync.mjs --status            # 查看当前版本、同步状态与后台监听状态
+node sync.mjs --status            # 查看当前版本、同步状态、监听与本机小服务状态
 node sync.mjs --force             # 强制重新同步全部前端资源
-node sync.mjs --uninstall-watcher # 移除 macOS 后台自动同步
+node sync.mjs --uninstall         # 移除全部 macOS LaunchAgent 并清理本机小服务配置
 node sync.mjs --enable            # 写入 desktop-settings.json（重启 T3 生效）
 node sync.mjs --disable           # 清除 desktop-settings.json 中的自定义前端
 ```
@@ -46,13 +51,17 @@ node sync.mjs --disable           # 清除 desktop-settings.json 中的自定义
 
 ## 为什么更新后需要同步？
 
-T3 的「使用自定义前端」目录模式是从 `~/.t3/custom-frontend` 读取网页文件，而不是直接读取 `app.asar`。安装 `--install-watcher` 后，macOS `launchd` 会监听 `T3 Code (Beta).app/Contents/Info.plist` 与 `ext/` 目录；T3 更新或你修改插件代码后，脚本会自动增量同步（复用未变更的静态资源）并最后更新 `index.html`，T3 桌面端会自动检测到变化并刷新。
+T3 的「使用自定义前端」目录模式是从 `~/.t3/custom-frontend` 读取网页文件，而不是直接读取 `app.asar`。运行 `--install` 后，macOS `launchd` 会注册两个后台任务：
+
+- `com.cli117.t3-plugins-sync`：按事件监听 `T3 Code (Beta).app/Contents/Info.plist`、`ext/` 与 `helper.mjs`，有变动时自动增量同步并更新 `index.html` 触发 T3 热重载（平时不常驻内存）。
+- `com.cli117.t3-plugins-helper`（`--no-helper` 可跳过）：复制到 `~/.t3/t3-plugins/helper.mjs` 并开机常驻，默认仅绑定 `127.0.0.1:43773`，以只读方式打开 SQLite，仅返回 token 数量与耗时数字（绝不返回对话原文），并校验 `Origin`（仅允许 `t3code://app` / `localhost` / `127.0.0.1`）与安装时生成的随机 token（权限 `0600` 存于 `~/.t3/t3-plugins/helper.json`）。未安装或访问远程环境时前端自动静默回退到纯前端模式。
 
 ## 目录结构
 
 ```text
 t3-plugins/
-├── sync.mjs                   # 增量同步脚本与 launchd 监听管理
+├── sync.mjs                   # 增量同步脚本、一键安装与 launchd 管理
+├── helper.mjs                 # 可选本机只读 Antigravity 子步指标服务（默认仅监听 127.0.0.1）
 ├── ext/
 │   ├── core/
 │   │   ├── ws-hook.js         # 拦截并复用 T3 RPC WebSocket（零侵入透传）
