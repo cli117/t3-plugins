@@ -194,7 +194,7 @@ const STYLES = `
   justify-content: space-between;
   gap: 12px;
 }
-.field label { font-size: 12px; color: var(--text); flex: 1; }
+.field label:not(.switch) { font-size: 12px; color: var(--text); flex: 1; }
 .field input[type="number"],
 .field input[type="text"],
 .field select {
