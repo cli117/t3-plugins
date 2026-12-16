@@ -15,6 +15,22 @@ function fmtInt(v) {
   return Math.round(v).toLocaleString();
 }
 
+function fmtPct(v, digits = 0) {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '--%';
+  return `${(v * 100).toFixed(digits)}%`;
+}
+
+const CACHE_ICON_SVG =
+  '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="8" cy="3.75" rx="5.25" ry="2.1"/><path d="M2.75 3.75v4.1c0 1.16 2.35 2.1 5.25 2.1s5.25-.94 5.25-2.1v-4.1"/><path d="M2.75 7.85v4.1c0 1.16 2.35 2.1 5.25 2.1s5.25-.94 5.25-2.1v-4.1"/></svg>';
+
+const CACHE_LEVEL_META = {
+  high: { label: '高命中', badge: 'ok' },
+  good: { label: '正常', badge: 'ok' },
+  cold: { label: '冷启动', badge: '' },
+  warn: { label: '偏低', badge: 'warn', tone: 'tone-warn' },
+  low: { label: '低命中', badge: 'danger', tone: 'tone-danger' },
+};
+
 export const tpsMeterPlugin = {
   id: 'tps-meter',
   name: '实时 TPS 监控',
@@ -35,6 +51,13 @@ export const tpsMeterPlugin = {
     {
       key: 'showTtft',
       label: '浮条显示首字耗时 (TTFT)',
+      type: 'boolean',
+      default: true,
+    },
+    {
+      key: 'showCache',
+      label: '浮条显示缓存命中率',
+      hint: '显示最新一步命中率，缓存骤降时变色提醒',
       type: 'boolean',
       default: true,
     },
@@ -148,9 +171,15 @@ export const tpsMeterPlugin = {
     ttftPrefix.textContent = 'TTFT';
     const ttftSlot = makeSlot('99.9s', '--');
     const ttftGroup = makeGroup(ttftPrefix, ttftSlot.wrap);
+    const cacheIcon = document.createElement('span');
+    cacheIcon.className = 'pill-cache-icon';
+    cacheIcon.innerHTML = CACHE_ICON_SVG;
+    const cacheSlot = makeSlot('100%', '--%');
+    const cacheGroup = makeGroup(cacheIcon, cacheSlot.wrap);
+    cacheGroup.title = '缓存命中率（优先显示最新一步，点击查看会话平均）';
     const ctxSlot = makeSlot('100%', '--%');
     const ctxGroup = makeGroup(ctxSlot.wrap);
-    btn.append(dot, mainSlot.wrap, ttftGroup, ctxGroup);
+    btn.append(dot, mainSlot.wrap, ttftGroup, cacheGroup, ctxGroup);
 
     function currentThreadId() {
       const route = store.getRoute();
@@ -163,7 +192,7 @@ export const tpsMeterPlugin = {
         el.innerHTML = `<div class="empty">请先打开一个会话</div>`;
         return;
       }
-      const { current, history } = tracker.getView(threadId, {
+      const { current, history, sessionCache } = tracker.getView(threadId, {
         mode: settings.mode,
         useNative: settings.useLocalHelper,
       });
@@ -228,13 +257,8 @@ export const tpsMeterPlugin = {
           : []),
         ['输出 Token', fmtInt(current.outputTokens)],
         ['思考 Token', fmtInt(current.reasoningTokens)],
-        ['输入 / 缓存', `${fmtInt(current.inputTokens)} / ${fmtInt(current.cachedInputTokens)}`],
-        [
-          '缓存命中 / 上下文',
-          `${current.cacheHitRate !== null ? `${(current.cacheHitRate * 100).toFixed(0)}%` : '--'} / ${
-            current.contextPct !== null ? `${current.contextPct.toFixed(0)}%` : '--'
-          }`,
-        ],
+        ['本轮输入', fmtInt(current.inputTokens)],
+        ['上下文占比', current.contextPct !== null ? `${current.contextPct.toFixed(0)}%` : '--'],
       ];
       for (const [k, v, fullWidth] of items) {
         const kv = document.createElement('div');
@@ -246,6 +270,57 @@ export const tpsMeterPlugin = {
         grid.appendChild(kv);
       }
       el.appendChild(grid);
+
+      const latest = current.latestCache;
+      const cacheSec = document.createElement('div');
+      cacheSec.className = 'pop-sec';
+      const cacheHead = document.createElement('div');
+      cacheHead.className = 'between';
+      const cacheTitle = document.createElement('span');
+      cacheTitle.className = 'kv-k';
+      cacheTitle.textContent = latest?.scope === 'step' ? '缓存命中 · 最新一步' : latest ? '缓存命中 · 本轮' : '缓存命中';
+      const meta = latest ? CACHE_LEVEL_META[latest.level] : null;
+      const cacheBadge = document.createElement('span');
+      cacheBadge.className = `badge${meta?.badge ? ` ${meta.badge}` : ''}`;
+      cacheBadge.textContent = meta ? meta.label : '待统计';
+      cacheHead.append(cacheTitle, cacheBadge);
+      cacheSec.appendChild(cacheHead);
+
+      const cacheGrid = document.createElement('div');
+      cacheGrid.className = 'kv-grid';
+      const sessLabel = sessionCache
+        ? `会话平均（${sessionCache.partial ? '已加载 ' : ''}${sessionCache.turnCount} 轮）`
+        : '会话平均命中率';
+      const cacheItems = [
+        [latest?.scope === 'step' ? '最新一步命中率' : '本轮命中率', latest ? fmtPct(latest.rate, 1) : '--', meta?.tone || ''],
+        [sessLabel, sessionCache ? fmtPct(sessionCache.rate, 1) : '--', ''],
+        ['缓存复用', latest ? fmtInt(latest.cached) : '--', ''],
+        ['未缓存新增', latest ? fmtInt(latest.uncached) : '--', ''],
+      ];
+      for (const [k, v, tone] of cacheItems) {
+        const kv = document.createElement('div');
+        kv.className = 'kv';
+        const kEl = document.createElement('span');
+        kEl.className = 'kv-k';
+        kEl.textContent = k;
+        const vEl = document.createElement('span');
+        vEl.className = `kv-v${tone ? ` ${tone}` : ''}`;
+        vEl.textContent = v;
+        kv.append(kEl, vEl);
+        cacheGrid.appendChild(kv);
+      }
+      cacheSec.appendChild(cacheGrid);
+      if (sessionCache) {
+        const foot = document.createElement('div');
+        foot.className = 'field-hint';
+        foot.style.marginTop = '5px';
+        foot.textContent =
+          current.nativeStepCount > 1 && current.cache
+            ? `本轮累计 ${fmtPct(current.cache.rate, 1)} · 会话累计 ${fmtInt(sessionCache.cached)} / ${fmtInt(sessionCache.total)}`
+            : `会话累计复用 ${fmtInt(sessionCache.cached)} / ${fmtInt(sessionCache.total)}`;
+        cacheSec.appendChild(foot);
+      }
+      el.appendChild(cacheSec);
 
       if (history.length > 0) {
         const list = document.createElement('div');
@@ -270,12 +345,20 @@ export const tpsMeterPlugin = {
 
     let dirty = false;
 
-    function setSecondary(ttftSec, contextPct) {
+    function setSecondary(ttftSec, latestCache, contextPct) {
       ttftGroup.hidden = !settings.showTtft;
       if (settings.showTtft) {
         const hasTtft = ttftSec !== null;
         ttftGroup.classList.toggle('muted', !hasTtft);
         setSlot(ttftSlot.val, hasTtft ? fmtSec(ttftSec) : '--', !hasTtft);
+      }
+      cacheGroup.hidden = !settings.showCache;
+      if (settings.showCache) {
+        const hasCache = Boolean(latestCache);
+        cacheGroup.classList.toggle('muted', !hasCache);
+        cacheGroup.classList.toggle('tone-warn', latestCache?.level === 'warn');
+        cacheGroup.classList.toggle('tone-danger', latestCache?.level === 'low');
+        setSlot(cacheSlot.val, hasCache ? fmtPct(latestCache.rate) : '--%', !hasCache);
       }
       ctxGroup.hidden = !settings.showContext;
       if (settings.showContext) {
@@ -291,7 +374,7 @@ export const tpsMeterPlugin = {
       if (!threadId) {
         dot.className = 'dot';
         setSlot(mainSlot.val, '-- tok/s');
-        setSecondary(null, null);
+        setSecondary(null, null, null);
         stopTick();
         if (ui.isPopoverOpen('tps-meter')) ui.updatePopover('tps-meter', renderPopover);
         return;
@@ -303,7 +386,7 @@ export const tpsMeterPlugin = {
       if (!current) {
         dot.className = 'dot';
         setSlot(mainSlot.val, '-- tok/s');
-        setSecondary(null, null);
+        setSecondary(null, null, null);
         stopTick();
       } else {
         dot.className = `dot ${current.phase === 'done' ? '' : current.phase}`;
@@ -324,7 +407,7 @@ export const tpsMeterPlugin = {
         } else {
           setSlot(mainSlot.val, '-- tok/s');
         }
-        setSecondary(current.ttftSec, current.contextPct);
+        setSecondary(current.ttftSec, current.latestCache, current.contextPct);
         if (current.phase === 'streaming' || current.phase === 'waiting' || current.phase === 'tool') {
           startTick();
         } else {

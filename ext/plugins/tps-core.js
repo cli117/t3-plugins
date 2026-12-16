@@ -39,6 +39,9 @@ function aggregateNativeSteps(steps, turn) {
   let responseTokens = 0;
   let streamingSec = 0;
   let totalTtftSec = 0;
+  let totalUncachedInput = 0;
+  let totalCachedInput = 0;
+  let latestCacheStep = null;
   let stepCount = 0;
   let first = null;
   let last = null;
@@ -54,8 +57,18 @@ function aggregateNativeSteps(steps, turn) {
     responseTokens += s.responseTokens || 0;
     streamingSec += s.streamingSec;
     if (typeof s.ttftSec === 'number' && s.ttftSec >= 0) totalTtftSec += s.ttftSec;
+    // Antigravity gen_metadata field 2 (inputTokens) is uncached-only; total input = uncached + cached.
+    const stepUncached = typeof s.inputTokens === 'number' && s.inputTokens >= 0 ? s.inputTokens : 0;
+    const stepCached = typeof s.cachedInputTokens === 'number' && s.cachedInputTokens >= 0 ? s.cachedInputTokens : 0;
+    const stepTotal = stepUncached + stepCached;
+    if (stepTotal > 0) {
+      totalUncachedInput += stepUncached;
+      totalCachedInput += stepCached;
+      latestCacheStep = { total: stepTotal, cached: stepCached };
+    }
   }
   if (stepCount === 0 || streamingSec <= 0.05) return null;
+  const totalInputTokens = totalUncachedInput + totalCachedInput;
   const streamingTps = outputTokens / streamingSec;
   const overallDenom = totalTtftSec + streamingSec;
   const overallTps = overallDenom > 0.05 ? outputTokens / overallDenom : streamingTps;
@@ -67,6 +80,10 @@ function aggregateNativeSteps(steps, turn) {
     outputTokens,
     thinkingTokens,
     responseTokens,
+    totalInputTokens: totalInputTokens > 0 ? totalInputTokens : null,
+    cachedInputTokens: totalInputTokens > 0 ? totalCachedInput : null,
+    latestInputTokens: latestCacheStep ? latestCacheStep.total : null,
+    latestCachedInputTokens: latestCacheStep ? latestCacheStep.cached : null,
     streamingSec,
     totalTtftSec,
     firstTtftSec: typeof first.ttftSec === 'number' ? first.ttftSec : null,
@@ -112,6 +129,22 @@ export function estimateTokens(text) {
   return score;
 }
 
+function makeCacheStat(totalInput, cachedInput, { isFirstCall = false, scope = 'turn' } = {}) {
+  if (typeof totalInput !== 'number' || typeof cachedInput !== 'number' || cachedInput < 0) return null;
+  const total = Math.max(totalInput, cachedInput);
+  if (!(total > 0)) return null;
+  const cached = Math.min(cachedInput, total);
+  const uncached = total - cached;
+  const rate = cached / total;
+  const pct = rate * 100;
+  let level = 'good';
+  if ((isFirstCall && cached === 0) || total < 12000) level = 'cold';
+  else if (pct < 25 && uncached >= 20000) level = 'low';
+  else if (pct < 50 && uncached >= 15000) level = 'warn';
+  else if (pct >= 75) level = 'high';
+  return { rate, total, cached, uncached, level, scope };
+}
+
 function emptyTurn(id, meta) {
   return {
     id,
@@ -135,6 +168,8 @@ function emptyTurn(id, meta) {
     reasoningTokens: null,
     inputTokens: null,
     cachedInputTokens: null,
+    lastStepInputTokens: null,
+    lastStepCachedInputTokens: null,
     usedTokens: null,
     maxTokens: null,
     exact: false,
@@ -186,7 +221,7 @@ export function computeToolWaitMs(toolIntervals, clampStart, clampEnd) {
   return total + (curE - curS);
 }
 
-export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming', native = null) {
+export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming', native = null, { isFirstTurn = false } = {}) {
   if (!turn) return null;
   const endMs = turn.completedAtMs ?? nowMs;
   const wallMs = turn.startedAtMs !== null ? Math.max(0, endMs - turn.startedAtMs) : 0;
@@ -235,16 +270,19 @@ export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming', nat
   }
 
   const primaryTps = mode === 'overall' ? overallTps : streamingTps;
-  const totalInput =
-    typeof turn.inputTokens === 'number' && typeof turn.cachedInputTokens === 'number'
-      ? Math.max(turn.inputTokens, turn.cachedInputTokens)
-      : typeof turn.inputTokens === 'number'
-        ? turn.inputTokens
-        : turn.cachedInputTokens;
-  const cacheHitRate =
-    totalInput && totalInput > 0 && typeof turn.cachedInputTokens === 'number'
-      ? turn.cachedInputTokens / totalInput
-      : null;
+  const hasExactInput = turn.exact && typeof turn.inputTokens === 'number' && typeof turn.cachedInputTokens === 'number';
+  const useNativeInput = !hasExactInput && Boolean(native && native.totalInputTokens !== null);
+  const inputTokens = useNativeInput ? native.totalInputTokens : turn.inputTokens;
+  const cachedInputTokens = useNativeInput ? native.cachedInputTokens : turn.cachedInputTokens;
+  const turnCache = makeCacheStat(inputTokens, cachedInputTokens, { isFirstCall: isFirstTurn, scope: 'turn' });
+  const isFirstStep = isFirstTurn && !(native && native.stepCount > 1);
+  const latestCache =
+    native && native.latestInputTokens !== null
+      ? makeCacheStat(native.latestInputTokens, native.latestCachedInputTokens, { isFirstCall: isFirstStep, scope: 'step' })
+      : turn.lastStepInputTokens !== null && turn.lastStepCachedInputTokens !== null
+        ? makeCacheStat(turn.lastStepInputTokens, turn.lastStepCachedInputTokens, { isFirstCall: isFirstTurn, scope: 'step' })
+        : turnCache;
+  const cacheHitRate = turnCache ? turnCache.rate : null;
   const contextPct =
     typeof turn.usedTokens === 'number' && typeof turn.maxTokens === 'number' && turn.maxTokens > 0
       ? Math.min(100, (turn.usedTokens / turn.maxTokens) * 100)
@@ -279,11 +317,13 @@ export function computeMetrics(turn, nowMs = Date.now(), mode = 'streaming', nat
     latestStepTps: native ? (mode === 'overall' ? native.latestOverallTps : native.latestStreamingTps) : null,
     latestStepOutputTokens: native ? native.latestOutputTokens : null,
     latestStepTtftSec: native ? native.latestTtftSec : null,
-    inputTokens: turn.inputTokens,
-    cachedInputTokens: turn.cachedInputTokens,
+    inputTokens,
+    cachedInputTokens,
     usedTokens: turn.usedTokens,
     maxTokens: turn.maxTokens,
     cacheHitRate,
+    cache: turnCache,
+    latestCache,
     contextPct,
     model: turn.model,
     provider: turn.provider,
@@ -300,6 +340,8 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         active: null,
         history: [],
         seenTurns: new Set(),
+        sessionTurnUsage: new Map(), // providerTurnId -> { total, cached }
+        hasMoreHistory: false,
         charLenById: new Map(),
         ignoredMirrorIds: new Set(),
         turnItemTypes: new Map(),
@@ -326,21 +368,40 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
     }
   }
 
+  function recordSessionUsage(st, turn) {
+    if (!turn || !turn.id || turn.id.startsWith('live:') || turn.id.startsWith('run:')) return;
+    if (!turn.exact && turn.phase !== 'done') return;
+    if (typeof turn.inputTokens !== 'number' || typeof turn.cachedInputTokens !== 'number') return;
+    const total = Math.max(turn.inputTokens, turn.cachedInputTokens);
+    if (!(total > 0) || turn.cachedInputTokens < 0) return;
+    st.sessionTurnUsage.set(turn.id, { total, cached: Math.min(turn.cachedInputTokens, total) });
+  }
+
   function applyUsage(turn, pt) {
     const ttu = pt.turnTokenUsage;
     const tu = pt.tokenUsage;
+    const hasTtuInput = typeof ttu?.inputTokens === 'number';
     if (ttu && typeof ttu === 'object') {
+      if (hasTtuInput) turn.inputTokens = ttu.inputTokens;
       if (typeof ttu.outputTokens === 'number') turn.outputTokens = ttu.outputTokens;
-      if (typeof ttu.inputTokens === 'number') turn.inputTokens = ttu.inputTokens;
       if (typeof ttu.cachedInputTokens === 'number') turn.cachedInputTokens = ttu.cachedInputTokens;
       if (typeof ttu.reasoningTokens === 'number') turn.reasoningTokens = ttu.reasoningTokens;
       if (ttu.usageStatus === 'complete' && typeof ttu.outputTokens === 'number') turn.exact = true;
     }
     if (tu && typeof tu === 'object') {
       if (typeof tu.outputTokens === 'number' && !turn.exact) turn.outputTokens = tu.outputTokens;
-      if (typeof tu.inputTokens === 'number' && turn.inputTokens === null) turn.inputTokens = tu.inputTokens;
-      if (typeof tu.cachedInputTokens === 'number' && turn.cachedInputTokens === null) {
-        turn.cachedInputTokens = tu.cachedInputTokens;
+      if (typeof tu.inputTokens === 'number' && typeof tu.cachedInputTokens === 'number') {
+        turn.lastStepInputTokens = tu.inputTokens;
+        turn.lastStepCachedInputTokens = tu.cachedInputTokens;
+        if (!turn.exact && !hasTtuInput) {
+          turn.inputTokens = tu.inputTokens;
+          turn.cachedInputTokens = tu.cachedInputTokens;
+        }
+      } else {
+        if (typeof tu.inputTokens === 'number' && turn.inputTokens === null) turn.inputTokens = tu.inputTokens;
+        if (typeof tu.cachedInputTokens === 'number' && turn.cachedInputTokens === null) {
+          turn.cachedInputTokens = tu.cachedInputTokens;
+        }
       }
       if (typeof tu.reasoningOutputTokens === 'number' && turn.reasoningTokens === null) {
         turn.reasoningTokens = tu.reasoningOutputTokens;
@@ -511,6 +572,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         }
       }
       if (Array.isArray(projection?.providerTurns) && projection.providerTurns.length > 0) {
+        st.hasMoreHistory = Boolean(hasMoreHistory);
         const sorted = [...projection.providerTurns].sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
         for (const pt of sorted) {
           if (!pt?.id) continue;
@@ -547,6 +609,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
               if (completedAtMs !== null) existing.completedAtMs = completedAtMs;
               if (existing.outputTokens !== null) recordHistory(st, existing);
             }
+            recordSessionUsage(st, existing);
             continue;
           }
 
@@ -580,6 +643,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
             turn.phase = 'done';
           }
           applyUsage(turn, pt);
+          recordSessionUsage(st, turn);
           st.seenTurns.add(pt.id);
           if (turn.phase === 'done') {
             if (turn.outputTokens !== null) recordHistory(st, turn);
@@ -710,6 +774,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
           const hist = st.history.find((h) => h.id === ptId);
           if (hist) {
             applyUsage(hist, payload);
+            recordSessionUsage(st, hist);
             if (payload.completedAt) hist.completedAtMs = parseIsoMs(payload.completedAt, hist.completedAtMs);
             if (st.active && st.active.id === ptId) st.active = cloneTurn(hist);
             return;
@@ -736,6 +801,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
         if (TERMINAL_ITEM_STATUSES.has(payload.status)) {
           finishTurn(st, turn, payload.status, parseIsoMs(payload.completedAt, ts));
         }
+        recordSessionUsage(st, turn);
         return;
       }
 
@@ -816,17 +882,48 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
 
     getView(threadId, { nowMs = Date.now(), mode = 'streaming', useNative = true } = {}) {
       const st = threads.get(threadId);
-      if (!st) return { current: null, history: [], display: null };
+      if (!st) return { current: null, history: [], display: null, sessionCache: null };
       const withCtx = (turn) =>
         turn && turn.usedTokens === null && st.contextUsage
           ? { ...turn, usedTokens: st.contextUsage.usedTokens, maxTokens: st.contextUsage.maxTokens }
           : turn;
       const curNative = useNative ? aggregateNativeSteps(st.nativeSteps, st.active) : null;
-      const current = computeMetrics(withCtx(st.active), nowMs, mode, curNative);
+      const activeId = st.active?.id;
+      const isFirstTurn =
+        !st.hasMoreHistory &&
+        (st.sessionTurnUsage.size === 0 || (st.sessionTurnUsage.size === 1 && activeId != null && st.sessionTurnUsage.has(activeId)));
+      const current = computeMetrics(withCtx(st.active), nowMs, mode, curNative, { isFirstTurn });
       const history = st.history.map((h) => ({
         id: h.id,
         ...computeMetrics(h, nowMs, mode, useNative ? aggregateNativeSteps(st.nativeSteps, h) : null),
       }));
+
+      let sessTotal = 0;
+      let sessCached = 0;
+      let sessTurns = 0;
+      const activeRunning = Boolean(st.active && st.active.phase !== 'done');
+      for (const [id, u] of st.sessionTurnUsage.entries()) {
+        if (activeRunning && id === activeId) continue;
+        sessTotal += u.total;
+        sessCached += u.cached;
+        sessTurns++;
+      }
+      if (
+        current &&
+        (activeRunning || (activeId != null && !st.sessionTurnUsage.has(activeId))) &&
+        current.cache
+      ) {
+        sessTotal += current.cache.total;
+        sessCached += current.cache.cached;
+        sessTurns++;
+      }
+      const baseSessionCache = makeCacheStat(sessTotal, sessCached, {
+        isFirstCall: sessTurns === 1 && !st.hasMoreHistory,
+        scope: 'session',
+      });
+      const sessionCache = baseSessionCache
+        ? { ...baseSessionCache, turnCount: sessTurns, partial: st.hasMoreHistory }
+        : null;
 
       let display = null;
       if (current && current.tps !== null) {
@@ -837,7 +934,7 @@ export function createTpsTracker({ burstGapMs = DEFAULT_BURST_GAP_MS } = {}) {
           display = { tps: prev.tps, estimated: prev.estimated, holdingPrev: true };
         }
       }
-      return { current, history, display };
+      return { current, history, display, sessionCache };
     },
   };
 }

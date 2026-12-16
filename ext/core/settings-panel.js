@@ -96,6 +96,9 @@ const STYLES = `
 .pill-group { display: inline-flex; align-items: center; gap: 4px; }
 .pill-group[hidden] { display: none; }
 .pill-sep { color: var(--muted); }
+.pill-cache-icon { display: inline-flex; align-items: center; flex: none; opacity: 0.8; }
+.tone-warn { color: var(--warn); }
+.tone-danger { color: var(--danger); }
 .dot {
   width: 6px;
   height: 6px;
@@ -383,7 +386,9 @@ const STYLES = `
 }
 .badge.ok { background: rgba(52, 211, 153, 0.15); color: var(--ok); }
 .badge.warn { background: rgba(251, 191, 36, 0.15); color: var(--warn); }
+.badge.danger { background: rgba(248, 113, 113, 0.15); color: var(--danger); }
 .badge.accent { background: var(--accent-bg); color: var(--accent); }
+.pop-sec { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
 .kv-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

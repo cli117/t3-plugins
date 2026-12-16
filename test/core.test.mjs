@@ -628,6 +628,75 @@ test('tpsTracker aggregates Antigravity native sub-steps bounded per turn and ho
   assert.equal(fallback.current.tps, null);
 });
 
+test('tpsTracker computes per-step and weighted session cache hit rates across >10 turns', () => {
+  const tracker = createTpsTracker();
+  const t0 = Date.parse('2026-12-16T12:00:00.000Z');
+  const iso = (s) => new Date(t0 + s * 1000).toISOString();
+
+  // 12 completed turns (exceeding MAX_HISTORY_PER_THREAD = 10) + 1 running turn.
+  const turns = [];
+  for (let i = 1; i <= 12; i++) {
+    turns.push({
+      id: `pt-${i}`,
+      ordinal: i,
+      status: 'completed',
+      startedAt: iso(i * 10),
+      completedAt: iso(i * 10 + 5),
+      turnTokenUsage: { usageStatus: 'complete', inputTokens: 10000, cachedInputTokens: 9000, outputTokens: 100 },
+    });
+  }
+  turns.push({ id: 'pt-13', ordinal: 13, status: 'running', startedAt: iso(200) });
+  tracker.onSnapshot('th-cache', { providerTurns: turns }, t0 + 201000, { hasMoreHistory: true });
+
+  // Antigravity native step inputTokens is uncached-only; step 2 drops sharply to trigger 'low'.
+  tracker.setNativeSteps('th-cache', [
+    { idx: 1, outputTokens: 200, inputTokens: 2000, cachedInputTokens: 18000, ttftSec: 1, streamingSec: 2, createdAtMs: t0 + 201000 },
+    { idx: 2, outputTokens: 200, inputTokens: 25000, cachedInputTokens: 5000, ttftSec: 1, streamingSec: 2, createdAtMs: t0 + 205000 },
+  ]);
+  const live = tracker.getView('th-cache', { nowMs: t0 + 210000 });
+  assert.equal(live.current.latestCache.scope, 'step');
+  assert.equal(live.current.latestCache.total, 30000);
+  assert.equal(live.current.latestCache.uncached, 25000);
+  assert.equal(live.current.latestCache.level, 'low');
+  assert.ok(Math.abs(live.current.cacheHitRate - 23000 / 50000) < 0.001);
+  // Session weighted average: (12*9000 + 23000) / (12*10000 + 50000) = 131000 / 170000.
+  assert.equal(live.sessionCache.turnCount, 13);
+  assert.equal(live.sessionCache.partial, true);
+  assert.ok(Math.abs(live.sessionCache.rate - 131000 / 170000) < 0.001);
+
+  // Completing pt-13 replaces running native contribution with exact turnTokenUsage (no double counting).
+  tracker.onEvent('th-cache', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(215),
+    payload: {
+      id: 'pt-13',
+      status: 'completed',
+      startedAt: iso(200),
+      completedAt: iso(215),
+      turnTokenUsage: { usageStatus: 'complete', inputTokens: 60000, cachedInputTokens: 30000, outputTokens: 400 },
+    },
+  });
+  const done = tracker.getView('th-cache', { nowMs: t0 + 216000 });
+  assert.equal(done.sessionCache.turnCount, 13);
+  assert.ok(Math.abs(done.sessionCache.rate - 138000 / 180000) < 0.001);
+
+  // First-turn first-call zero cache stays 'cold'; second Codex tokenUsage update refreshes latestCache.
+  tracker.onEvent('th-cdx', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(300),
+    payload: { id: 'c-1', status: 'running', startedAt: iso(300), tokenUsage: { inputTokens: 30000, cachedInputTokens: 0 } },
+  });
+  assert.equal(tracker.getView('th-cdx', { nowMs: t0 + 301000 }).current.latestCache.level, 'cold');
+  tracker.onEvent('th-cdx', {
+    type: 'provider-turn.updated',
+    occurredAt: iso(310),
+    payload: { id: 'c-1', status: 'running', startedAt: iso(300), tokenUsage: { inputTokens: 30000, cachedInputTokens: 24000 } },
+  });
+  const cdx = tracker.getView('th-cdx', { nowMs: t0 + 311000 });
+  assert.equal(cdx.current.latestCache.level, 'high');
+  assert.ok(Math.abs(cdx.current.latestCache.rate - 0.8) < 0.001);
+});
+
 test('helper parses gen_metadata protobuf and serves authenticated read-only steps', async () => {
   const varint = (n) => {
     const out = [];
