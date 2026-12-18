@@ -23,6 +23,7 @@ test('injectIntoIndexHtml inserts before first module script and stays idempoten
   const raw = '<html><head><title>T3</title><script type="module" src="/assets/index.js"></script></head></html>';
   const once = injectIntoIndexHtml(raw, { t3Version: '0.1.16', extHash: 'abc' });
   assert.ok(once.indexOf('/ext/core/ws-hook.js') < once.indexOf('/assets/index.js'));
+  assert.ok(once.indexOf('/ext/core/markdown-hook.js') < once.indexOf('/assets/index.js'));
   assert.ok(once.indexOf('/ext/core/loader.js') < once.indexOf('/assets/index.js'));
   const twice = injectIntoIndexHtml(once, { t3Version: '0.1.17', extHash: 'def' });
   assert.equal((twice.match(/t3-plugins:start/g) || []).length, 1);
@@ -1045,12 +1046,14 @@ test('helper update endpoints cache ETag, guard dirty git repos, validate tarbal
     'sync.mjs': 'export const ok = 1;\n',
     'helper.mjs': 'export const ok = 1;\n',
     'ext/core/ws-hook.js': '(() => {})();\n',
+    'ext/core/markdown-hook.js': '(() => {})();\n',
     'ext/core/loader.js': 'export const ok = 1;\n',
   });
   const badSyntaxTar = makeTarball({
     'sync.mjs': 'export const = ;\n',
     'helper.mjs': 'export const ok = 1;\n',
     'ext/core/ws-hook.js': '(() => {})();\n',
+    'ext/core/markdown-hook.js': '(() => {})();\n',
     'ext/core/loader.js': 'export const ok = 1;\n',
   });
 
@@ -1150,4 +1153,189 @@ test('helper update endpoints cache ETag, guard dirty git repos, validate tarbal
     await new Promise((r) => srv.close(r));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+function buildSyntheticMarkdownWasm({ includeSeed = true } = {}) {
+  const section = (id, body) => [id, body.length, ...body];
+  const str = (s) => [s.length, ...Buffer.from(s, 'utf8')];
+  const types = includeSeed
+    ? [2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 0] // ()->i32, (i32)->()
+    : [1, 0x60, 0, 1, 0x7f];
+  const funcs = includeSeed ? [2, 0, 1] : [1, 0];
+  const mem = [1, 0, 1];
+  const exportsBody = includeSeed
+    ? [3, ...str('memory'), 0x02, 0, ...str('render'), 0x00, 0, ...str('seed'), 0x00, 1]
+    : [2, ...str('memory'), 0x02, 0, ...str('render'), 0x00, 0];
+  // render(): returns memory[31] (u8)
+  const renderBody = [0, 0x41, 0, 0x2d, 0, 31, 0x0b];
+  const seedBody = [0, 0x0b];
+  const codeBody = includeSeed
+    ? [2, renderBody.length, ...renderBody, seedBody.length, ...seedBody]
+    : [1, renderBody.length, ...renderBody];
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, types),
+    ...section(3, funcs),
+    ...section(5, mem),
+    ...section(7, exportsBody),
+    ...section(10, codeBody),
+  ]);
+}
+
+test('markdown-hook sets singleTilde=false flag on matching WASM instances, handles memory.grow, and respects toggle', async () => {
+  const hookSrc = fs.readFileSync(new URL('../ext/core/markdown-hook.js', import.meta.url), 'utf8');
+
+  const createSandbox = (storedJson = null) => {
+    const waProxy = {
+      Module: WebAssembly.Module,
+      Instance: WebAssembly.Instance,
+      Memory: WebAssembly.Memory,
+      instantiate: WebAssembly.instantiate.bind(WebAssembly),
+    };
+    const sandbox = {
+      WebAssembly: waProxy,
+      Uint8Array,
+      Proxy,
+      Reflect,
+      WeakMap,
+      Object,
+      Boolean,
+      JSON,
+      localStorage: {
+        getItem(k) {
+          return k === 't3-plugins:v1' ? storedJson : null;
+        },
+      },
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(hookSrc, sandbox);
+    return sandbox;
+  };
+
+  // 1. Default enabled when localStorage has no entry.
+  const sb = createSandbox(null);
+  assert.equal(sb.__T3_EXT_MD__.isEnabled(), true);
+
+  const mdBytes = buildSyntheticMarkdownWasm({ includeSeed: true });
+  const mdMod = new sb.WebAssembly.Module(mdBytes);
+  const inst = new sb.WebAssembly.Instance(mdMod, {});
+  assert.equal(inst instanceof WebAssembly.Instance, true);
+  assert.equal(sb.__T3_EXT_MD__.getStats().hookedCount, 1);
+
+  // Byte 31 starts with cjk=1 | directives=64 -> hook must OR in bit 4 -> 69.
+  new Uint8Array(inst.exports.memory.buffer)[31] = 1 | 64;
+  assert.equal(inst.exports.render(), 1 | 64 | 4);
+
+  // Survives memory.grow() (detached ArrayBuffer).
+  inst.exports.memory.grow(1);
+  new Uint8Array(inst.exports.memory.buffer)[31] = 1;
+  assert.equal(inst.exports.render(), 1 | 4);
+
+  // Runtime toggle off stops setting bit 4.
+  sb.__T3_EXT_MD__.setEnabled(false);
+  new Uint8Array(inst.exports.memory.buffer)[31] = 1;
+  assert.equal(inst.exports.render(), 1);
+
+  // Non-matching WASM module is untouched.
+  sb.__T3_EXT_MD__.setEnabled(true);
+  const otherMod = new sb.WebAssembly.Module(buildSyntheticMarkdownWasm({ includeSeed: false }));
+  const otherInst = new sb.WebAssembly.Instance(otherMod, {});
+  new Uint8Array(otherInst.exports.memory.buffer)[31] = 1;
+  assert.equal(otherInst.exports.render(), 1);
+  assert.equal(sb.__T3_EXT_MD__.getStats().hookedCount, 1);
+
+  // Async WebAssembly.instantiate (both Module and bytes overloads) also wraps matching module.
+  const instFromMod = await sb.WebAssembly.instantiate(mdMod, {});
+  new Uint8Array(instFromMod.exports.memory.buffer)[31] = 1;
+  assert.equal(instFromMod.exports.render(), 1 | 4);
+
+  const { instance: instFromBytes } = await sb.WebAssembly.instantiate(mdBytes, {});
+  new Uint8Array(instFromBytes.exports.memory.buffer)[31] = 1;
+  assert.equal(instFromBytes.exports.render(), 1 | 4);
+
+  // 2. Respects persisted enabled=false at initial boot.
+  const sbOff = createSandbox(JSON.stringify({ plugins: { 'markdown-tilde-fix': { enabled: false } } }));
+  assert.equal(sbOff.__T3_EXT_MD__.isEnabled(), false);
+  const instOff = new sbOff.WebAssembly.Instance(mdMod, {});
+  new Uint8Array(instOff.exports.memory.buffer)[31] = 1;
+  assert.equal(instOff.exports.render(), 1);
+});
+
+test('markdown-hook disables single-tilde strikethrough on real T3 bundled Markdown WASM when present', (t) => {
+  const assetsDir = path.join(os.homedir(), '.t3', 'custom-frontend', 'assets');
+  if (!fs.existsSync(assetsDir)) {
+    t.skip('custom-frontend assets directory not present');
+    return;
+  }
+  const chunkName = fs
+    .readdirSync(assetsDir)
+    .find((f) => f.startsWith('collapsible-') && f.endsWith('.js'));
+  if (!chunkName) {
+    t.skip('T3 collapsible chunk not found');
+    return;
+  }
+  const chunkSrc = fs.readFileSync(path.join(assetsDir, chunkName), 'utf8');
+  const match = chunkSrc.match(/var VC=atob\(`([^`]+)`\)/);
+  if (!match) {
+    t.skip('bundled WASM payload not found in collapsible chunk');
+    return;
+  }
+
+  const hookSrc = fs.readFileSync(new URL('../ext/core/markdown-hook.js', import.meta.url), 'utf8');
+  const waProxy = {
+    Module: WebAssembly.Module,
+    Instance: WebAssembly.Instance,
+    Memory: WebAssembly.Memory,
+    instantiate: WebAssembly.instantiate.bind(WebAssembly),
+  };
+  const sandbox = {
+    WebAssembly: waProxy,
+    Uint8Array,
+    Proxy,
+    Reflect,
+    WeakMap,
+    Object,
+    Boolean,
+    JSON,
+    localStorage: { getItem: () => null },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(hookSrc, sandbox);
+
+  const mod = new sandbox.WebAssembly.Module(Buffer.from(match[1], 'base64'));
+  const inst = new sandbox.WebAssembly.Instance(mod, {});
+  inst.exports.seed(42);
+
+  const renderHtml = (input) => {
+    const encoded = new TextEncoder().encode(input);
+    const offset = 4 * 65536;
+    const mem = new Uint8Array(inst.exports.memory.buffer);
+    const dv = new DataView(inst.exports.memory.buffer);
+    mem.set(encoded, offset);
+    dv.setUint8(0, 0);
+    dv.setUint8(1, 0);
+    dv.setUint16(32, 0, true);
+    dv.setUint8(31, 1); // cjk=true, singleTilde=true (T3 default for assistant messages)
+    dv.setUint16(34, 0, true);
+    dv.setUint32(44, 0, true);
+    dv.setUint32(2, encoded.length, true);
+    dv.setUint16(26, 0, true);
+    dv.setUint32(22, 0, true);
+    mem.fill(0, offset + encoded.length, offset + encoded.length + 32);
+    inst.exports.render();
+    const outOff = dv.getUint32(6, true);
+    const outLen = dv.getUint32(10, true);
+    return new TextDecoder().decode(new Uint8Array(inst.exports.memory.buffer, outOff, outLen));
+  };
+
+  const sample = '价格 6万~8万，另付 500~1000 元，以及 ~~真正删除线~~ 还有 ~单波浪~';
+  const fixed = renderHtml(sample);
+  assert.ok(fixed.includes('6万~8万'), `expected intact range, got: ${fixed}`);
+  assert.ok(fixed.includes('500~1000'), `expected intact range, got: ${fixed}`);
+  assert.ok(fixed.includes('~单波浪~'), `expected intact single tilde, got: ${fixed}`);
+  assert.ok(fixed.includes('<del>真正删除线</del>'), `expected double-tilde strikethrough, got: ${fixed}`);
+
+  sandbox.__T3_EXT_MD__.setEnabled(false);
+  const raw = renderHtml(sample);
+  assert.ok(raw.includes('<del>8万，另付 500</del>'), `expected original bug when disabled, got: ${raw}`);
 });

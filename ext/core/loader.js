@@ -3,8 +3,9 @@ import { createStore } from './store.js';
 import { createUiHost } from './settings-panel.js';
 import { tpsMeterPlugin } from '../plugins/tps-meter.js';
 import { settledCleanerPlugin } from '../plugins/settled-cleaner.js';
+import { markdownTildeFixPlugin } from '../plugins/markdown-tilde-fix.js';
 
-const BUILTIN_PLUGINS = [tpsMeterPlugin, settledCleanerPlugin];
+const BUILTIN_PLUGINS = [tpsMeterPlugin, settledCleanerPlugin, markdownTildeFixPlugin];
 
 function boot() {
   if (window.T3Plugins) return;
@@ -70,6 +71,7 @@ function boot() {
     store,
     ui,
     ws: wsHook,
+    markdown: globalThis.__T3_EXT_MD__ || null,
   };
 }
 

@@ -234,6 +234,7 @@ export function injectIntoIndexHtml(html, meta) {
     INJECT_START,
     `<script>window.__T3_EXT_META__=${safeMeta};</script>`,
     '<script src="/ext/core/ws-hook.js"></script>',
+    '<script src="/ext/core/markdown-hook.js"></script>',
     '<script type="module" src="/ext/core/loader.js"></script>',
     INJECT_END,
   ].join('\n    ');

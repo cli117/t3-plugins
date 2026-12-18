@@ -19,6 +19,9 @@
    - 按「超期天数」「标题关键词」「极短条目数」筛选 Settled 会话，支持点击「加载更早」分页拉取历史 Settled；连接多个环境时自动显示所属环境标签并提供按环境筛选。
    - 自动跳过当前会话、运行中、后台任务、等待确认，以及（可开关）置顶与存在未关闭 PR 的会话。
    - 仅执行可逆的 `archive` 归档操作（带二次确认），归档后可在 T3「设置 → 已归档会话」随时恢复。
+3. **禁用单波浪删除线（`markdown-tilde-fix`，默认开启）**
+   - 修复 T3 助手回复中成对单波浪号（如数值区间 `6万~8万`、`500~1000`）被内置 WASM Markdown 引擎误渲染为删除线的问题，同时保留标准双波浪删除线（`~~删除线~~`）。
+   - 通过 `ext/core/markdown-hook.js` 在模块加载前拦截 Markdown WASM 实例并置位其内置的 `singleTilde: false` 标志位，不修改 `app.asar` 或混淆 JS，随 T3 自动升级持续生效。
 
 ## 快速使用（macOS）
 
@@ -67,6 +70,7 @@ t3-plugins/
 ├── ext/
 │   ├── core/
 │   │   ├── ws-hook.js         # 拦截并复用 T3 RPC WebSocket（零侵入透传）
+│   │   ├── markdown-hook.js   # 拦截 Markdown WASM 引擎禁用单波浪删除线
 │   │   ├── compact.js         # compactShell / idTable 解码
 │   │   ├── config.js          # localStorage 配置持久化与导入导出
 │   │   ├── store.js           # 会话 / 项目 / 路由状态与 RPC 封装
@@ -76,7 +80,8 @@ t3-plugins/
 │       ├── tps-core.js        # TPS 计时与 Token 估算/校准逻辑
 │       ├── tps-meter.js       # 实时 TPS 浮条与详情弹窗
 │       ├── settled-core.js    # Settled 筛选与保护规则
-│       └── settled-cleaner.js # Settled 批量归档面板
+│       ├── settled-cleaner.js # Settled 批量归档面板
+│       └── markdown-tilde-fix.js # 禁用单波浪删除线开关插件
 └── test/
     └── core.test.mjs          # 核心逻辑单元测试
 ```

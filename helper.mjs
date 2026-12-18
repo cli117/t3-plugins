@@ -20,7 +20,13 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SHA_RE = /^[0-9a-f]{40}$/i;
 const UPDATE_REPO = 'cli117/t3-plugins';
 const UPDATE_BRANCH = 'main';
-const REQUIRED_UPDATE_FILES = ['sync.mjs', 'helper.mjs', 'ext/core/ws-hook.js', 'ext/core/loader.js'];
+const REQUIRED_UPDATE_FILES = [
+  'sync.mjs',
+  'helper.mjs',
+  'ext/core/ws-hook.js',
+  'ext/core/markdown-hook.js',
+  'ext/core/loader.js',
+];
 const MAX_TARBALL_BYTES = 10 * 1024 * 1024;
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 43773;
